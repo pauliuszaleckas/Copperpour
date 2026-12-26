@@ -298,6 +298,9 @@ pub(crate) fn registered_executable() -> Result<PathBuf> {
     if let Some(stable) = homebrew_stable_exe(&exe) {
         return Ok(stable);
     }
+    if let Some(package) = winget_package_exe(&exe) {
+        return Ok(package);
+    }
     Ok(PCM_SERVER_DIR
         .and_then(|dir| pcm_launcher_for(&exe, dir))
         .unwrap_or(exe))
@@ -325,6 +328,21 @@ pub(crate) fn homebrew_link_path(exe: &Path) -> Option<PathBuf> {
         return None;
     }
     Some(cellar_dir.parent()?.join("bin").join("copperpour"))
+}
+
+/// The package's own `copperpour.exe` when `exe` is WinGet's `WinGet\Links` symlink
+/// to it. `winget upgrade` keeps the package path, but deletes the link when it runs
+/// without the right to create symlinks (#1702).
+fn winget_package_exe(exe: &Path) -> Option<PathBuf> {
+    let links = exe.parent()?;
+    if !links.file_name()?.eq_ignore_ascii_case("Links")
+        || !links.parent()?.file_name()?.eq_ignore_ascii_case("WinGet")
+    {
+        return None;
+    }
+    fs::read_link(exe)
+        .ok()
+        .filter(|target| target.is_absolute())
 }
 
 /// The other path a Homebrew install may have written its hooks with: the link
@@ -3617,6 +3635,38 @@ mod tests {
             None,
             "relative path"
         );
+    }
+
+    /// The layout `winget install` made on Windows for the v0.21.0 archive (#1702).
+    #[test]
+    fn a_winget_link_maps_to_the_package_executable() {
+        let temp = TempDir::new().unwrap();
+        let winget = temp.path().join("Microsoft/WinGet");
+        let package = winget
+            .join("Packages/Copperpour.Copperpour_Microsoft.Winget.Source_8wekyb3d8bbwe")
+            .join("copperpour.exe");
+        let link = winget.join("Links/copperpour.exe");
+        let other_dir = winget.join("Other/copperpour.exe");
+        let other_owner = temp.path().join("tools/Links/copperpour.exe");
+        for file in [&package, &link, &other_dir, &other_owner] {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+        }
+        fs::write(&package, b"MZ").unwrap();
+        assert_eq!(winget_package_exe(&package), None, "already the package");
+
+        for link in [&link, &other_dir, &other_owner] {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&package, link).unwrap();
+            #[cfg(windows)]
+            match std::os::windows::fs::symlink_file(&package, link) {
+                // ERROR_PRIVILEGE_NOT_HELD: neither Developer Mode nor elevated.
+                Err(error) if error.raw_os_error() == Some(1314) => return,
+                result => result.unwrap(),
+            }
+        }
+        assert_eq!(winget_package_exe(&link), Some(package));
+        assert_eq!(winget_package_exe(&other_dir), None, "not in Links");
+        assert_eq!(winget_package_exe(&other_owner), None, "not WinGet's Links");
     }
 
     /// `init` and `uninstall` may run on either side of a `brew link` or
