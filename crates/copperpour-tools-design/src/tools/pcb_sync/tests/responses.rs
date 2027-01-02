@@ -1138,7 +1138,9 @@ async fn sync_refuses_a_footprint_with_data_of_a_newer_kicad() {
     }
     let served = ServedSync::holding(held).await;
     let reporter = isolated_sync_reporter(&served);
-    let netlist = r1_on_beside_c1(STOCK_0603);
+    // An update in place: the dry run skips a replacement that would.
+    let netlist =
+        r1_on_beside_c1("Resistor_SMD:R_0402").replace("(value \"10k\")", "(value \"22k\")");
     let plan = served.dry_run(&netlist).await;
     assert_eq!(plan["status"], "ready", "{plan:#}");
     let (is_error, reply) = served

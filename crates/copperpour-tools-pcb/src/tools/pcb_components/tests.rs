@@ -194,6 +194,101 @@ fn repair_restores_graphics_and_preserves_live_pad_identity_and_net() {
     assert_eq!(texts, ["custom-board-text"]);
 }
 
+/// A repair rebuilds pads and drawings from the library, which has none of the
+/// data only KiCad 11 has (#67).
+#[test]
+fn a_repair_keeps_or_refuses_kicad_11_data() {
+    use copperpour_ipc::builders::pack_any;
+    use copperpour_ipc::proto::kiapi::{board::types as board, common::types as common};
+
+    const FOOTPRINT: &str = "kiapi.board.types.FootprintInstance";
+    let footprint = |items: Vec<prost_types::Any>| {
+        pack_any(
+            &board::FootprintInstance {
+                definition: Some(board::Footprint {
+                    items,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            FOOTPRINT,
+        )
+    };
+    let hole = |diameter: f64| board::DrillProperties {
+        diameter: Some(copperpour_ipc::builders::vec2(diameter, diameter)),
+        ..Default::default()
+    };
+    let property = vec![common::CustomProperty {
+        key: "k".into(),
+        value: "v".into(),
+    }];
+    let placed = board::Pad {
+        number: "1".into(),
+        pad_stack: Some(board::PadStack {
+            layers: vec![board::BoardLayer::BlFCu as i32],
+            drill: Some(hole(1.0)),
+            front_post_machining: Some(board::PostMachiningProperties {
+                mode: board::ViaDrillPostMachiningMode::VdpmCounterbore as i32,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        custom_properties: property.clone(),
+        sim_electrical_type: board::PadSimElectricalType::PsetSource as i32,
+        ..Default::default()
+    };
+    let pad = |pad: &board::Pad| pack_any(pad, "kiapi.board.types.Pad");
+    let library = |diameter| {
+        footprint(vec![pad(&board::Pad {
+            number: "1".into(),
+            pad_stack: Some(board::PadStack {
+                drill: Some(hole(diameter)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })])
+    };
+
+    let current = footprint(vec![pad(&placed)]);
+    let repaired = merge_clean_footprint_children(&current, &library(1.0)).unwrap();
+    let repaired = board::FootprintInstance::decode(repaired.value.as_slice()).unwrap();
+    let kept = board::Pad::decode(repaired.definition.unwrap().items[0].value.as_slice()).unwrap();
+    assert_eq!(kept.custom_properties, placed.custom_properties);
+    assert_eq!(kept.sim_electrical_type, placed.sim_electrical_type);
+    assert_eq!(
+        kept.pad_stack.unwrap().front_post_machining,
+        placed.pad_stack.as_ref().unwrap().front_post_machining
+    );
+
+    let refused = |current: &prost_types::Any, library: &prost_types::Any, why: &str| {
+        let error = merge_clean_footprint_children(current, library)
+            .expect_err(why)
+            .to_string();
+        assert!(error.contains(why), "{error}");
+    };
+    refused(&current, &library(1.2), "changes the hole of pad 1");
+    let graphic = board::BoardGraphicShape {
+        custom_properties: property,
+        ..Default::default()
+    };
+    let drawn = pack_any(&graphic, "kiapi.board.types.BoardGraphicShape");
+    refused(
+        &footprint(vec![pad(&placed), drawn]),
+        &library(1.0),
+        "KiCad 11 graphic data",
+    );
+    let mut custom = placed.clone();
+    custom.pad_stack.as_mut().unwrap().copper_layers = vec![board::PadStackLayer {
+        custom_shapes: vec![graphic],
+        ..Default::default()
+    }];
+    refused(
+        &footprint(vec![pad(&custom)]),
+        &library(1.0),
+        "KiCad 11 custom-shape data on pad 1",
+    );
+}
+
 #[test]
 fn repair_merge_failure_is_scoped_to_one_footprint() {
     use copperpour_ipc::proto::kiapi;

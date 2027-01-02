@@ -494,6 +494,7 @@ fn hidden_field(
         name: field.name.clone(),
         text: Some(text),
         visible: false,
+        custom_properties: vec![],
     }
 }
 
@@ -857,9 +858,11 @@ pub(super) fn prepare_replacements(
 
 /// Each planned replacement built once against the live footprint, as the
 /// apply builds it, so a footprint the builder refuses makes the dry run a
-/// conflict instead of failing the apply after a `ready`. Replacements whose
+/// conflict instead of failing the apply after a `ready`. So does one that would
+/// erase data that decoding the live footprint dropped. Replacements whose
 /// footprint was not read are refused already and skipped here.
 pub(super) fn replacements_that_cannot_be_built(
+    client: &copperpour_ipc::KiCadIpcClient,
     plan: &SyncPlan,
     replacements: &BTreeMap<String, crate::tools::pcb_footprint_update::ReplacementFootprint>,
     copper_layers: u32,
@@ -898,6 +901,12 @@ pub(super) fn replacements_that_cannot_be_built(
                     &snapshot.net_codes,
                     zone_frame,
                 )
+            })
+            .and_then(|built| {
+                client.check_update_keeps_unread_fields(&copperpour_ipc::builders::pack_any(
+                    &built,
+                    "kiapi.board.types.FootprintInstance",
+                ))
             });
         if let Err(error) = built {
             diagnostics.push(footprint_conflict(

@@ -903,7 +903,7 @@ A footprint linked to any unit of a multi-unit symbol is that symbol's, as KiCad
 A symbol with no footprint assigned is reported under `unassigned_footprints` and the sync proceeds for every other component.
 A pin KiCad left unconnected needs no pad, so a keyed header's footprint is synced.
 A part whose footprint cannot be placed or rebuilt, lacks a connected pad, or would lose what KiCad's API drops, a zone's lock included, is skipped and listed under `skipped_footprints` in the dry run and the apply, and every other part is still synced; with nothing else to apply, the dry run is a conflict.
-A footprint whose update would erase data a newer KiCad added that Copperpour cannot read ("holds data from a newer KiCad") instead refuses the whole apply with `plan_blocked` before `UpdateItems` is sent; the dry run does not detect it.
+A footprint whose update would erase data a newer KiCad added that Copperpour cannot read ("holds data from a newer KiCad") instead refuses the whole apply with `plan_blocked` before `UpdateItems` is sent; the dry run does not detect it, except for a footprint to be replaced: that one is skipped as `unsupported_library_footprint`, as is one holding KiCad 11 data that the new footprint would drop ("holds KiCad 11 …").
 A footprint the schematic names differently is replaced in place, as KiCad's Update PCB replaces it; a locked one keeps its footprint with a note.
 Added and replaced library footprints carry `custom` pad stacks with supported per-layer geometry, custom-shaped layers included.
 A pad net change on a net routed copper uses is a `routed_pad_net_change` conflict until `acknowledged_net_changes` names it; the plan moves each via and copper zone whose net leaves the schematic as KiCad's Update PCB does (`copper_net_changes`) and notes those it leaves while a pad keeps the net (no note for a zone on a net whose name starts with a schematic net's name); where no pad keeps it, KiCad removes the net, and the plan moves those vias and zones, and each track and arc on it, to no net (`to` empty; `kind` `track` or `arc` for a track or arc), even when nothing else changes, leaving to KiCad's commit the copper KiCad lists as connected to a reassigned pad, through a zone too, unless it is routed only to pads that take two nets or none; the apply of that plan then reports each named net's routed copper and a DRC of the board under the project's rules.
@@ -1349,7 +1349,7 @@ Defaults to a non-mutating dry run; apply requires its exact plan revision.
 Preserves supported placed-instance state and pad nets, except [unit metadata before KiCad 10.0.8](docs/TROUBLESHOOTING.md#footprint-unit-metadata-disappears-after-a-live-pcb-edit).
 Field text, fabrication attributes and clearance overrides (solder mask/paste margins, zone connection and copper clearance) are kept unless reset_text_content, reset_fabrication_attributes or reset_clearance_overrides is set.
 Skips a footprint whose library entry can't be resolved, read or carried (unsupported library clauses included: footprint groups, copper zones, duplicate properties, font faces, hatch fills, `fp_text_box`, dimensions, arc-bearing polygons/custom primitives and unsupported padstack clauses), or that owns a group, listing each in `skipped_footprints` and counting it in `coverage.skipped_footprint`, and refreshes the rest; refuses the run if a footprint's groups can't be read from the live board.
-A footprint whose update would erase data a newer KiCad added that Copperpour cannot read refuses the whole run as a `conflict` before `UpdateItems` is sent, instead of being skipped.
+A footprint whose update would erase data a newer KiCad added that Copperpour cannot read refuses the whole run as a `conflict`, in the dry run too, instead of being skipped.
 Carries supported pad drill offsets, pad clearance, chamfers, trapezoids, unconnected annular-ring modes, footprint private layers and graphic stroke line styles (`default`, `solid`, `dash`, `dot`, `dash_dot`, `dash_dot_dot`).
 For `custom` pad stacks, compares and verifies supported geometry, custom-shaped layers included, on each board copper layer, remapping layers for back-side footprints, where custom pad primitives are mirrored as KiCad's flip mirrors them.
 Reports the shared `outcome`; after an uncertain apply, inspect the listed footprints before retrying.
@@ -1365,6 +1365,7 @@ Ignores the inherited child lock flag on pads when comparing library definitions
 List the graphic items inside a footprint placed on the board — silkscreen, fabrication, and courtyard artwork — with the UUID needed to edit one.
 Points are footprint-local millimetres; `coordinates` `board` gives board-absolute ones.
 Reports `editable`, plus `outlines` and `holes` for polygons.
+A KiCad 11 ellipse or elliptical arc is listed by its center, as `ellipse` or `ellipse_arc` with `editable` false.
 Copper on F.Cu or B.Cu whose solder mask is open reports `solder_mask` true, and `solder_mask_margin_mm` when it sets its own margin; KiCad reports the mask from 10.0.7.
 Requires KiCAD running with the board open; returns `editor_unavailable` when no PCB editor answers at the IPC endpoint (`AS_UNHANDLED` or `AS_UNIMPLEMENTED`), `plan_blocked` when KiCad is busy or not ready, and `invalid_argument` when no footprint has `reference`.
 
@@ -1605,7 +1606,7 @@ A group's UUID moves the whole group on supported KiCad versions (10.0.7 minimum
 Text boxes and rounded rectangles turn by multiples of 90° only.
 Nothing is rerouted: `boundary_connections` lists copper left behind, and `copper_check` refuses a pad on another net's copper.
 A missing or unreadable inventory or an outline missing a centred pad blocks even a preview; the outline test cannot detect stale outlines for off-centre pads.
-Refuses other types, a group moved in part, teardrops, tuning patterns, hatches KiCad's API would drop, a graphic Copperpour cannot read (a KiCad 11 ellipse), and locked, missing or duplicate targets.
+Refuses other types, a group moved in part, teardrops, tuning patterns, hatches KiCad's API would drop, a KiCad 11 ellipse or elliptical arc, a graphic without geometry Copperpour can read, and locked, missing or duplicate targets.
 Before KiCad 10.0.7, a via whose teardrop settings differ from KiCad's defaults refuses the call with `plan_blocked`, since KiCad's API would reset them.
 Dry run by default; apply needs `expected_plan_revision`.
 Read back, board text compared (but for the copper zone settings a rule area does not use, which KiCad resets, and before KiCad 10.0.7 on moved items only, a via's `free` setting and pads' teardrop settings, fabrication property, and zone connections, which KiCad resets and the reply names in `not_carried`), a net change undone; else `mutation_outcome_uncertain`, as is a dropped commit that sent a group, since KiCad's rollback can leave group members outside their groups.

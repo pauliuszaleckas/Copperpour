@@ -4,28 +4,28 @@
 use super::*;
 use serde_json::json;
 
-const HIROSE: &str = include_str!(
+pub(super) const HIROSE: &str = include_str!(
     "../../../../../copperpour-core/tests/fixtures/rule_areas_hirose_kicad10.kicad_mod"
 );
-const HIROSE_FRONT_180: &[u8] = include_bytes!(
+pub(super) const HIROSE_FRONT_180: &[u8] = include_bytes!(
     "../../../../../copperpour-core/tests/fixtures/kicad11_graphics_hirose_front_180_ipc.bin"
 );
-const OSCILLATOR: &str = include_str!(
+pub(super) const OSCILLATOR: &str = include_str!(
     "../../../../../copperpour-core/tests/fixtures/rule_areas_oscillator_kicad10.kicad_mod"
 );
-const OSCILLATOR_FRONT_30: &[u8] = include_bytes!(
+pub(super) const OSCILLATOR_FRONT_30: &[u8] = include_bytes!(
     "../../../../../copperpour-core/tests/fixtures/rule_areas_oscillator_front_30_kicad11_ipc.bin"
 );
-const ATPAK: &str = include_str!(
+pub(super) const ATPAK: &str = include_str!(
     "../../../../../copperpour-core/tests/fixtures/issue_1001_atpak_2_kicad10.kicad_mod"
 );
-const ATPAK_FRONT_37: &[u8] = include_bytes!(
+pub(super) const ATPAK_FRONT_37: &[u8] = include_bytes!(
     "../../../../../copperpour-core/tests/fixtures/kicad11_graphics_atpak_front_37_ipc.bin"
 );
 
 /// The served dry run for a captured footprint against `source` as its
 /// library.
-async fn plan(capture: &[u8], source: &str) -> serde_json::Value {
+pub(super) async fn plan(capture: &[u8], source: &str) -> serde_json::Value {
     let placed = decode_captured_footprint(capture);
     let id = placed.definition.as_ref().unwrap().id.as_ref().unwrap();
     let (_temp, board) = library_project(&id.library_nickname, &id.entry_name, source);

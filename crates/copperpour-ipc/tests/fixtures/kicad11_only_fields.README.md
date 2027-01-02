@@ -4,7 +4,7 @@ A board with data only KiCad 11 has, and KiCad 11's `GetItems` answer for it. Us
 `unread_fields_test.rs` and by `live_unread_field_tests.rs` in `copperpour-core`
 ([#1899](https://github.com/Copperpour/Copperpour/issues/1899)).
 
-| Item | Data the vendored protocol lacks |
+| Item | Data KiCad 10 does not have |
 |---|---|
 | Footprint R1 | custom property, and one each on a pad and a graphic |
 | Footprint R2 | custom property, `fp_ellipse` |

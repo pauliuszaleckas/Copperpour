@@ -164,6 +164,8 @@ pub fn replace_footprint(
     zone_frame: FootprintZoneFrame,
 ) -> Result<kiapi::board::types::FootprintInstance> {
     let library = &library.0;
+    // Before the fields go below, since one may hold what this refuses.
+    refuse_unpreserved_kicad_11_data(current, |_| true)?;
     let (library_nickname, entry_name) = library
         .library_id
         .split_once(':')
@@ -212,6 +214,275 @@ pub fn replace_footprint(
         .context("typed footprint builder returned an invalid item")
 }
 
+/// The post-machining of a placed pad's hole, which the library reader does not
+/// read. Its size and depth fit that hole, so it goes only to a pad with the
+/// same one.
+#[derive(Clone, PartialEq)]
+pub(crate) struct PostMachinedHole {
+    front: Option<kiapi::board::types::PostMachiningProperties>,
+    back: Option<kiapi::board::types::PostMachiningProperties>,
+    diameter: Option<kiapi::common::types::Vector2>,
+}
+
+impl PostMachinedHole {
+    pub(crate) fn of(stack: &kiapi::board::types::PadStack) -> Option<Self> {
+        use kiapi::board::types::ViaDrillPostMachiningMode as Mode;
+
+        // KiCad's pad dialog marks each drilled pad it saves as not
+        // post-machined, which is the same as saying nothing.
+        let machined = |side: Option<kiapi::board::types::PostMachiningProperties>| {
+            side.filter(|side| {
+                !matches!(side.mode(), Mode::VdpmUnknown | Mode::VdpmNotPostMachined)
+            })
+        };
+        let (front, back) = (
+            machined(stack.front_post_machining),
+            machined(stack.back_post_machining),
+        );
+        (front.is_some() || back.is_some()).then(|| Self {
+            front,
+            back,
+            diameter: stack.drill.as_ref().and_then(|drill| drill.diameter),
+        })
+    }
+
+    pub(crate) fn carry_to(
+        &self,
+        stack: &mut kiapi::board::types::PadStack,
+        number: &str,
+    ) -> Result<()> {
+        if stack.drill.as_ref().and_then(|drill| drill.diameter) != self.diameter {
+            bail!(
+                "the library changes the hole of pad {number}, which has KiCad 11 \
+                 post-machining; update it in KiCad"
+            );
+        }
+        stack.front_post_machining = self.front;
+        stack.back_post_machining = self.back;
+        Ok(())
+    }
+}
+
+/// What `item`, a footprint's child, holds that only KiCad 11 has and that an
+/// item built from the library would lose, as the library reader does not read
+/// it. A pad's own properties are not among it: its callers carry them over.
+pub(crate) fn unpreserved_kicad_11_data(item: &prost_types::Any) -> Result<Option<String>> {
+    use kiapi::board::types as board;
+    use kiapi::common::types::graphic_shape::Geometry;
+
+    fn read<M: Message + Default>(item: &prost_types::Any, what: &str) -> Result<M> {
+        M::decode(item.value.as_slice())
+            .with_context(|| format!("board footprint contains an invalid {what}"))
+    }
+    let graphic_data = |graphic: &board::BoardGraphicShape| {
+        !graphic.custom_properties.is_empty()
+            || graphic.pad_custom_shape_options.is_some()
+            || graphic.shape.as_ref().is_some_and(|shape| {
+                shape.start_ending.is_some()
+                    || shape.end_ending.is_some()
+                    || matches!(
+                        shape.geometry,
+                        Some(Geometry::Ellipse(_) | Geometry::EllipseArc(_))
+                    )
+            })
+    };
+    let name = item.type_url.rsplit('.').next().unwrap_or_default();
+    Ok(match name {
+        "Body3D" => Some("a KiCad 11 Body3D extrusion body".to_string()),
+        "Field" => {
+            let field: board::Field = read(item, "field")?;
+            let text_has = field
+                .text
+                .as_ref()
+                .is_some_and(|text| !text.custom_properties.is_empty());
+            (!field.custom_properties.is_empty() || text_has)
+                .then(|| "KiCad 11 field custom properties".to_string())
+        }
+        "BoardGraphicShape" => {
+            graphic_data(&read(item, "graphic")?).then(|| "KiCad 11 graphic data".to_string())
+        }
+        "Pad" => {
+            let pad: board::Pad = read(item, "pad")?;
+            pad.pad_stack
+                .iter()
+                .flat_map(|stack| &stack.copper_layers)
+                .flat_map(|layer| &layer.custom_shapes)
+                .any(graphic_data)
+                .then(|| format!("KiCad 11 custom-shape data on pad {}", pad.number))
+        }
+        "ReferenceImage" => {
+            let image: board::ReferenceImage = read(item, "reference image")?;
+            // KiCad 10 sends neither an angle nor an opacity.
+            let turned = image
+                .orientation
+                .is_some_and(|angle| angle.value_degrees != 0.0);
+            let translucent = image.opacity.is_some_and(|opacity| opacity != 1.0);
+            (!image.custom_properties.is_empty() || turned || translucent)
+                .then(|| "KiCad 11 reference-image data".to_string())
+        }
+        "Table" => {
+            let table: board::Table = read(item, "table")?;
+            let cell_has = table.cells.iter().any(|cell| {
+                !cell.custom_properties.is_empty()
+                    || cell
+                        .text_box
+                        .as_ref()
+                        .is_some_and(|text| !text.custom_properties.is_empty())
+            });
+            (!table.custom_properties.is_empty() || cell_has)
+                .then(|| "KiCad 11 table custom properties".to_string())
+        }
+        _ => {
+            let (what, properties) = match name {
+                "BoardText" => (
+                    "text",
+                    read::<board::BoardText>(item, "text item")?.custom_properties,
+                ),
+                "BoardTextBox" => (
+                    "text-box",
+                    read::<board::BoardTextBox>(item, "text box")?.custom_properties,
+                ),
+                "ReferencePoint" => (
+                    "reference-point",
+                    read::<board::ReferencePoint>(item, "reference point")?.custom_properties,
+                ),
+                "Zone" => ("zone", read::<board::Zone>(item, "zone")?.custom_properties),
+                "Dimension" => (
+                    "dimension",
+                    read::<board::Dimension>(item, "dimension")?.custom_properties,
+                ),
+                "Barcode" => (
+                    "barcode",
+                    read::<board::Barcode>(item, "barcode")?.custom_properties,
+                ),
+                "Group" => (
+                    "group",
+                    read::<board::Group>(item, "group")?.custom_properties,
+                ),
+                _ => return Ok(None),
+            };
+            (!properties.is_empty()).then(|| format!("KiCad 11 {what} custom properties"))
+        }
+    })
+}
+
+/// Refuse a rebuild of `current` from the library when one of its children
+/// holds [`unpreserved_kicad_11_data`], or pads sharing a number hold different
+/// KiCad 11 data, which goes to the new pads by number. A custom field that
+/// the rebuild does not drop, by its name, keeps what it holds.
+fn refuse_unpreserved_kicad_11_data(
+    current: &kiapi::board::types::FootprintInstance,
+    drops_field: impl Fn(&str) -> bool,
+) -> Result<()> {
+    let mut pads = BTreeMap::new();
+    for item in current.definition.iter().flat_map(|found| &found.items) {
+        if copperpour_ipc::builders::any_is(item, "kiapi.board.types.Field") {
+            let field = kiapi::board::types::Field::decode(item.value.as_slice())
+                .context("board footprint contains an invalid field")?;
+            if !drops_field(&field.name) {
+                continue;
+            }
+        }
+        if let Some(held) = unpreserved_kicad_11_data(item)? {
+            bail!(
+                "footprint '{}' holds {held} that library refresh cannot preserve; update it in \
+                 KiCad",
+                copperpour_ipc::builders::field_text(current.reference_field.as_ref())
+            );
+        }
+        if !copperpour_ipc::builders::any_is(item, "kiapi.board.types.Pad") {
+            continue;
+        }
+        let pad = kiapi::board::types::Pad::decode(item.value.as_slice())
+            .context("board footprint contains an invalid pad")?;
+        let machining = pad.pad_stack.as_ref().and_then(PostMachinedHole::of);
+        let held = (pad.custom_properties, pad.sim_electrical_type, machining);
+        let (properties, role, machining) = pads.entry(pad.number.clone()).or_insert(held.clone());
+        let conflict = if *properties != held.0 {
+            "custom properties"
+        } else if *role != held.1 {
+            "simulation roles"
+        } else if *machining != held.2 {
+            "post-machining"
+        } else {
+            continue;
+        };
+        bail!(
+            "logical pad {} carries conflicting KiCad 11 {conflict}",
+            pad.number
+        );
+    }
+    Ok(())
+}
+
+/// `footprint` without the KiCad 11 data that the library reader does not read,
+/// to compare a placed footprint with its library.
+fn without_kicad_11_data(
+    footprint: &kiapi::board::types::FootprintInstance,
+) -> Result<kiapi::board::types::FootprintInstance> {
+    use kiapi::board::types as board;
+
+    fn edit<M: Message + Default>(
+        item: &mut prost_types::Any,
+        edit: impl Fn(&mut M),
+    ) -> Result<()> {
+        let mut message =
+            M::decode(item.value.as_slice()).context("board footprint contains an invalid item")?;
+        edit(&mut message);
+        item.value = message.encode_to_vec();
+        Ok(())
+    }
+    fn clear_graphic(graphic: &mut board::BoardGraphicShape) {
+        graphic.custom_properties.clear();
+        graphic.pad_custom_shape_options = None;
+        if let Some(shape) = graphic.shape.as_mut() {
+            shape.start_ending = None;
+            shape.end_ending = None;
+        }
+    }
+    let mut footprint = footprint.clone();
+    for item in footprint
+        .definition
+        .iter_mut()
+        .flat_map(|found| &mut found.items)
+    {
+        match item.type_url.rsplit('.').next().unwrap_or_default() {
+            "Pad" => edit(item, |pad: &mut board::Pad| {
+                pad.custom_properties.clear();
+                pad.sim_electrical_type = 0;
+                if let Some(stack) = pad.pad_stack.as_mut() {
+                    stack.front_post_machining = None;
+                    stack.back_post_machining = None;
+                    for layer in &mut stack.copper_layers {
+                        layer.custom_shapes.iter_mut().for_each(clear_graphic);
+                    }
+                }
+            })?,
+            "BoardGraphicShape" => edit(item, clear_graphic)?,
+            "BoardText" => edit(item, |text: &mut board::BoardText| {
+                text.custom_properties.clear();
+            })?,
+            "BoardTextBox" => edit(item, |text: &mut board::BoardTextBox| {
+                text.custom_properties.clear();
+            })?,
+            "Field" => edit(item, |field: &mut board::Field| {
+                field.custom_properties.clear();
+                if let Some(text) = field.text.as_mut() {
+                    text.custom_properties.clear();
+                }
+            })?,
+            "ReferencePoint" => edit(item, |point: &mut board::ReferencePoint| {
+                point.custom_properties.clear();
+            })?,
+            "Zone" => edit(item, |zone: &mut board::Zone| {
+                zone.custom_properties.clear()
+            })?,
+            _ => {}
+        }
+    }
+    Ok(footprint)
+}
+
 pub(super) fn build_updated_instance(
     current: &kiapi::board::types::FootprintInstance,
     library: &LibraryFootprint,
@@ -255,15 +526,21 @@ pub(super) fn build_updated_instance(
     // carries it by pad number alone, its rule for the net: where pads share
     // a number, the first of them speaks for every new pad with that number.
     let mut old_pins = BTreeMap::<String, kiapi::board::types::SymbolPinInfo>::new();
+    let mut old_pad_custom_props =
+        BTreeMap::<String, Vec<kiapi::common::types::CustomProperty>>::new();
+    let mut old_pad_sim_roles = BTreeMap::<String, i32>::new();
+    let mut old_pad_machining = BTreeMap::<String, Option<PostMachinedHole>>::new();
     for item in &current_definition.items {
         if !item.type_url.ends_with("kiapi.board.types.Pad") {
             continue;
         }
         let pad = kiapi::board::types::Pad::decode(item.value.as_slice())
             .context("board footprint contains an invalid pad")?;
+        let machining = pad.pad_stack.as_ref().and_then(PostMachinedHole::of);
         // Check removal as well as addition, including when other fields in
         // the same footprint triggered the rebuild.
         verify_pads |= pad.copper_clearance_override.is_some()
+            || machining.is_some()
             || pad.pad_stack.as_ref().is_some_and(|stack| {
                 stack.r#type != kiapi::board::types::PadStackType::PstNormal as i32
                     || matches!(
@@ -284,6 +561,10 @@ pub(super) fn build_updated_instance(
         if let Some(pin) = pad.symbol_pin.clone() {
             old_pins.entry(pad.number.clone()).or_insert(pin);
         }
+        // Pads that share a number hold the same, or the refusal below applies.
+        old_pad_custom_props.insert(pad.number.clone(), pad.custom_properties.clone());
+        old_pad_sim_roles.insert(pad.number.clone(), pad.sim_electrical_type);
+        old_pad_machining.insert(pad.number.clone(), machining);
         let Some(net) = pad.net.filter(|net| !net.name.is_empty()) else {
             continue;
         };
@@ -310,6 +591,31 @@ pub(super) fn build_updated_instance(
                 "library update removes connected pad {number} on net '{}'{}",
                 net.name,
                 if routed { " with routed copper" } else { "" }
+            );
+        }
+    }
+    for number in old_pad_custom_props
+        .iter()
+        .filter(|(_, props)| !props.is_empty())
+        .map(|(number, _)| number)
+        .chain(
+            old_pad_sim_roles
+                .iter()
+                .filter(|(_, role)| **role != 0)
+                .map(|(number, _)| number),
+        )
+        .chain(
+            old_pad_machining
+                .iter()
+                .filter(|(_, machining)| machining.is_some())
+                .map(|(number, _)| number),
+        )
+        .collect::<BTreeSet<_>>()
+    {
+        if !new_numbers.contains(number.as_str()) {
+            bail!(
+                "library update removes pad {number}, which holds KiCad 11 data that cannot \
+                 be preserved; update it in KiCad"
             );
         }
     }
@@ -376,6 +682,15 @@ pub(super) fn build_updated_instance(
         .definition
         .context("typed footprint builder returned no definition")?;
     definition.attributes = library.definition.attributes.clone();
+    definition.height = current_definition.height;
+    if !resets.fabrication_attributes
+        && let Some(cur_def_attrs) = current_definition.attributes.as_ref()
+    {
+        definition
+            .attributes
+            .get_or_insert_default()
+            .exclude_from_simulation = cur_def_attrs.exclude_from_simulation;
+    }
     // The library's groups and private layers, as KiCad's `ExchangeFootprint`
     // keeps the new footprint's and copies none from the old one.
     definition.net_ties = library.net_ties.clone();
@@ -439,6 +754,9 @@ pub(super) fn build_updated_instance(
             let (shape, anchor) = (layer.shape, layer.custom_anchor_shape);
             let flipped_padstack =
                 is_back && stack.r#type != kiapi::board::types::PadStackType::PstNormal as i32;
+            if let Some(machined) = old_pad_machining.get(&pad.number).and_then(Option::as_ref) {
+                machined.carry_to(stack, &pad.number)?;
+            }
             let zone = if flipped_padstack {
                 PadZoneSettings::of_flipped_padstack(shape)
             } else {
@@ -457,6 +775,12 @@ pub(super) fn build_updated_instance(
                     name: old.name.clone(),
                 });
             pad.symbol_pin = old_pins.get(&pad.number).cloned();
+            if let Some(props) = old_pad_custom_props.get(&pad.number) {
+                pad.custom_properties = props.clone();
+            }
+            if let Some(&role) = old_pad_sim_roles.get(&pad.number) {
+                pad.sim_electrical_type = role;
+            }
             *item = copperpour_ipc::builders::pack_any(&pad, "kiapi.board.types.Pad");
         } else if is_back && item.type_url.ends_with("kiapi.board.types.BoardText") {
             let mut text = kiapi::board::types::BoardText::decode(item.value.as_slice())?;
@@ -500,6 +824,7 @@ pub(super) fn build_updated_instance(
             attributes.exclude_from_position_files = current_attributes.exclude_from_position_files;
             attributes.exclude_from_bill_of_materials =
                 current_attributes.exclude_from_bill_of_materials;
+            attributes.exclude_from_simulation = current_attributes.exclude_from_simulation;
         }
         if !resets.clearance_overrides {
             attributes.allow_soldermask_bridges = current_attributes.allow_soldermask_bridges;
@@ -596,8 +921,18 @@ pub(super) fn build_updated_instance(
             }
         }
     }
-    let (changed_domains, verify_reloaded_graphics) =
-        planned_changed_domains(&compared, &updated, zone_frame)?;
+    let (changed_domains, verify_reloaded_graphics) = planned_changed_domains(
+        &without_kicad_11_data(&compared)?,
+        &without_kicad_11_data(&updated)?,
+        zone_frame,
+    )?;
+    // A footprint that matches its library is not sent, and so loses nothing.
+    if !changed_domains.is_empty() {
+        // `merge_custom_properties` replaces the fields the library has too.
+        refuse_unpreserved_kicad_11_data(current, |name| {
+            library.properties.iter().any(|field| field.name == name)
+        })?;
+    }
     let preserved = PreservedState::derive(current, &updated, &old_nets);
     Ok(PreparedUpdate {
         item: copperpour_ipc::builders::pack_any(&updated, "kiapi.board.types.FootprintInstance"),
