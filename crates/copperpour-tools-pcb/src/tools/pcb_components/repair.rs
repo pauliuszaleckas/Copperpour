@@ -87,12 +87,13 @@ pub(super) fn issue_244_counts(
 /// Replace only a footprint definition's mixed child list with a clean copy
 /// built from its library. Everything owned by the placed instance — KIID,
 /// placement, symbol path, flags and fields — stays on the original message.
-/// Named/legitimate pads keep their live KIID, net and lock state by number;
-/// only #244's anonymous, layerless pads disappear.
+/// Named/legitimate pads keep their live KIID, net, lock state and KiCad 11
+/// data by number; only #244's anonymous, layerless pads disappear.
 pub(super) fn merge_clean_footprint_children(
     current: &prost_types::Any,
     clean: &prost_types::Any,
 ) -> anyhow::Result<prost_types::Any> {
+    use crate::tools::pcb_footprint_update::{PostMachinedHole, unpreserved_kicad_11_data};
     use copperpour_ipc::proto::kiapi;
 
     let mut current = kiapi::board::types::FootprintInstance::decode(current.value.as_slice())
@@ -124,7 +125,14 @@ pub(super) fn merge_clean_footprint_children(
 
     let mut current_pads: BTreeMap<String, VecDeque<kiapi::board::types::Pad>> = BTreeMap::new();
     for child in &current_definition.items {
-        if !copperpour_ipc::builders::any_is(child, "kiapi.board.types.Pad") {
+        let is_pad = copperpour_ipc::builders::any_is(child, "kiapi.board.types.Pad");
+        if (is_pad
+            || copperpour_ipc::builders::any_is(child, "kiapi.board.types.BoardGraphicShape"))
+            && let Some(held) = unpreserved_kicad_11_data(child)?
+        {
+            anyhow::bail!("the footprint holds {held} that the repair cannot preserve");
+        }
+        if !is_pad {
             continue;
         }
         let pad = kiapi::board::types::Pad::decode(child.value.as_slice())
@@ -159,6 +167,11 @@ pub(super) fn merge_clean_footprint_children(
         pad.id = preserved.id;
         pad.net = preserved.net;
         pad.locked = preserved.locked;
+        pad.custom_properties = preserved.custom_properties;
+        pad.sim_electrical_type = preserved.sim_electrical_type;
+        if let Some(machined) = preserved.pad_stack.as_ref().and_then(PostMachinedHole::of) {
+            machined.carry_to(pad.pad_stack.get_or_insert_default(), &pad.number)?;
+        }
         child = copperpour_ipc::builders::pack_any(&pad, "kiapi.board.types.Pad");
         clean_items.push(child);
     }

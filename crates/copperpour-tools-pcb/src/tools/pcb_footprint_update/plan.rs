@@ -248,6 +248,43 @@ pub(super) fn refuse_group_replacements(
     Ok(())
 }
 
+/// Refuse the plan if an update would erase data that decoding the placed
+/// footprint dropped, such as the sizes of KiCad 10's post-machining, as
+/// KiCad's own message of it is not in `plan`. The apply would refuse it.
+pub(super) fn refuse_lost_unread_fields(
+    client: &copperpour_ipc::KiCadIpcClient,
+    plan: &mut UpdatePlan,
+) {
+    let lost = plan
+        .changes
+        .iter()
+        .zip(&plan.prepared_items)
+        .filter_map(|(change, item)| {
+            let error = client.check_update_keeps_unread_fields(item).err()?;
+            Some(UpdateDiagnostic {
+                code: "footprint_update_conflict".to_string(),
+                message: format!("{error:#}"),
+                reference: Some(change.reference.clone()),
+            })
+        })
+        .collect::<Vec<_>>();
+    refuse_plan(plan, lost);
+}
+
+/// Turn `plan` into a conflict that changes nothing, unless `diagnostics` is
+/// empty.
+fn refuse_plan(plan: &mut UpdatePlan, diagnostics: Vec<UpdateDiagnostic>) {
+    if diagnostics.is_empty() {
+        return;
+    }
+    plan.status = PlanStatus::Conflict;
+    plan.coverage.conflicts.planned += diagnostics.len();
+    plan.coverage.changed.planned = 0;
+    plan.changes.clear();
+    plan.prepared_items.clear();
+    plan.diagnostics.extend(diagnostics);
+}
+
 /// Skip each change whose footprint owns a group, then refuse the plan if
 /// any footprint's groups could not be read.
 pub(super) fn apply_owned_groups(plan: &mut UpdatePlan, groups: OwnedGroups) {
@@ -273,14 +310,7 @@ pub(super) fn apply_owned_groups(plan: &mut UpdatePlan, groups: OwnedGroups) {
             plan.status = PlanStatus::Noop;
         }
     }
-    if !groups.unknown.is_empty() {
-        plan.status = PlanStatus::Conflict;
-        plan.coverage.conflicts.planned += groups.unknown.len();
-        plan.coverage.changed.planned = 0;
-        plan.changes.clear();
-        plan.prepared_items.clear();
-        plan.diagnostics.extend(groups.unknown);
-    }
+    refuse_plan(plan, groups.unknown);
 }
 
 /// What `board_text` says about the groups the planned footprints own.

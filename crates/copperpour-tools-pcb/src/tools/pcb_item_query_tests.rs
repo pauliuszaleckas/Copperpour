@@ -3668,8 +3668,8 @@ fn ellipse_ids(text: &str) -> Vec<String> {
     ids
 }
 
-/// A graphic whose geometry the vendored protocol lacks is listed by KiCad's
-/// box of it, and the rest of the region with it (#1900).
+/// An ellipse or elliptical arc, which the query does not measure, is listed by
+/// KiCad's box of it, and the rest of the region with it (#1900).
 #[tokio::test]
 async fn kicad_11s_ellipses_are_listed_by_kicads_box_with_the_rest() {
     for board in [ELLIPSES, ELLIPSE_ARCS] {

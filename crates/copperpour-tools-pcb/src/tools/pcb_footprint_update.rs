@@ -26,7 +26,7 @@ pub use shared::{ZoneNet, apply_library_fields, zone_net, zone_net_from_settings
 
 pub use apply::replace_footprint;
 pub(in crate::tools) use apply::transform_library_property;
-pub(crate) use apply::{mirror_graphic, mirror_pad};
+pub(crate) use apply::{PostMachinedHole, mirror_graphic, mirror_pad, unpreserved_kicad_11_data};
 pub use library_footprint::ReplacementFootprint;
 pub use normalize::normalized_rule_areas;
 #[cfg(test)]
@@ -36,7 +36,7 @@ pub(crate) use owned_groups::{owned_group_reasons_by_kiid_in, refuse_owned_group
 use plan::{
     CountPair, PlanStatus, Reply, UpdateCoverage, UpdateDiagnostic, UpdateFilters, UpdatePlan,
     coverage_json, parse_filters, plan_response, plan_updates, refuse_group_replacements,
-    reopen_notes, snapshot_routed_nets,
+    refuse_lost_unread_fields, reopen_notes, snapshot_routed_nets,
 };
 use readback::{uncertain_after_commit, verify_refresh};
 
@@ -475,6 +475,7 @@ fn plan_live_refresh(
         &kicad,
     );
     refuse_group_replacements(client, document, &mut plan)?;
+    refuse_lost_unread_fields(client, &mut plan);
     Ok((plan, kicad))
 }
 

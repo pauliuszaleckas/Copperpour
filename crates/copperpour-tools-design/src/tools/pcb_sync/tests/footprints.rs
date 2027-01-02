@@ -1425,6 +1425,59 @@ async fn a_replacement_needs_no_pad_for_a_pin_kicad_left_unconnected() {
     assert_eq!(applied["status"], "applied", "{applied:#}");
 }
 
+/// KiCad 10 sends the sizes of a pad's post-machining as numbers, which the
+/// vendored protocol cannot decode, and KiCad 11 sends ones it can. The dry run
+/// names a footprint whose replacement would drop either, so that the apply
+/// does not fail after a `ready`.
+#[tokio::test]
+async fn a_replacement_that_would_drop_kicad_data_is_refused_in_the_dry_run() {
+    use copperpour_ipc::builders::{any_is, pack_any};
+    use copperpour_ipc::proto::kiapi::board::types::{FootprintInstance, Pad, ReferenceImage};
+    use prost::encoding::{bytes, int32};
+
+    let image = ReferenceImage {
+        opacity: Some(0.5),
+        ..Default::default()
+    };
+    for kicad_10 in [true, false] {
+        let mut held = holding_r1();
+        let mut r1 = FootprintInstance::decode(held.footprints[0].value.as_slice()).unwrap();
+        let items = &mut r1.definition.as_mut().unwrap().items;
+        if kicad_10 {
+            let child = items
+                .iter_mut()
+                .find(|child| any_is(child, "kiapi.board.types.Pad"))
+                .unwrap();
+            let mut pad = Pad::decode(child.value.as_slice()).unwrap();
+            let mut counterbore = Vec::new();
+            int32::encode(1, &2, &mut counterbore);
+            int32::encode(2, &2_000_000, &mut counterbore);
+            let mut stack = pad.pad_stack.take().unwrap().encode_to_vec();
+            bytes::encode(12, &counterbore, &mut stack);
+            child.value = pad.encode_to_vec();
+            bytes::encode(6, &stack, &mut child.value);
+        } else {
+            items.push(pack_any(&image, "kiapi.board.types.ReferenceImage"));
+        }
+        held.footprints[0] = pack_any(&r1, "kiapi.board.types.FootprintInstance");
+        let served = ServedSync::holding(held).await;
+        let netlist = r1_netlist_with("10k", STOCK_0603, "", R1_PIN_3_NO_CONNECT);
+
+        let plan = served.dry_run(&netlist).await;
+
+        assert_eq!(plan["status"], "conflict", "{plan:#}");
+        let named = plan["diagnostics"].to_string();
+        assert!(named.contains("unsupported_library_footprint"), "{plan:#}");
+        assert!(named.contains("R1 cannot be replaced by"), "{plan:#}");
+        let held = if kicad_10 {
+            "field 6.12."
+        } else {
+            "KiCad 11 reference-image data"
+        };
+        assert!(named.contains(held), "{plan:#}");
+    }
+}
+
 /// A replacement takes its pads from the library, so it resets their teardrop
 /// settings and zone connections on KiCad 10.0.7 and later too, but not the
 /// fabrication property, which is the library's (#2149, #2193).

@@ -1140,6 +1140,7 @@ pub(crate) async fn handle_update_pcb_from_schematic(
                     .map_err(planning_read_error)?
                     .copper_layer_count;
                 preflight.extend(replacements_that_cannot_be_built(
+                    client,
                     &plan,
                     &replacements,
                     copper,
