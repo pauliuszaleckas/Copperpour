@@ -164,6 +164,7 @@ impl ServerHooks for NoopServerHooks {
             name: "call_tool".to_string(),
             description: "Dispatch a tool from the supplied test catalogue.".to_string(),
             input_schema: crate::mcp::handler::call_tool_input_schema(),
+            annotations: Some(crate::router::tool_annotations::for_tool("call_tool")),
         }]
     }
 }

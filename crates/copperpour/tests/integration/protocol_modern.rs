@@ -934,3 +934,119 @@ fn search_and_dispatch_agree_on_every_tool() {
         assert_eq!(server.modern_tools(Via::Stdio), before);
     }
 }
+
+#[test]
+fn tools_list_emits_consistent_mcp_annotations_across_protocols() {
+    use std::collections::BTreeMap;
+
+    let mut server = Server::spawn(json!({ "eager_toolsets": true }));
+    let legacy = server.legacy("tools/list", json!({}))["tools"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let modern_stdio = server.modern_tools(Via::Stdio);
+    let modern_http = server.modern_tools(Via::Http);
+
+    assert!(legacy.len() > 300, "legacy count={}", legacy.len());
+    assert_eq!(modern_stdio.len(), modern_http.len());
+
+    let collect = |label: &str, tools: &[Value]| -> BTreeMap<String, Value> {
+        let mut map = BTreeMap::new();
+        for tool in tools {
+            let name = tool["name"].as_str().expect("tool name").to_string();
+            let annotations = tool["annotations"]
+                .as_object()
+                .unwrap_or_else(|| panic!("{label}: '{name}' missing annotations: {tool}"));
+            for key in [
+                "readOnlyHint",
+                "destructiveHint",
+                "idempotentHint",
+                "openWorldHint",
+            ] {
+                assert!(
+                    annotations.get(key).is_some_and(Value::is_boolean),
+                    "{label}: '{name}' missing boolean {key}: {annotations:?}"
+                );
+            }
+            assert!(
+                map.insert(name.clone(), tool["annotations"].clone())
+                    .is_none(),
+                "{label}: duplicate tool '{name}'"
+            );
+        }
+        map
+    };
+
+    let legacy_map = collect("2025-06-18", &legacy);
+    let modern_stdio_map = collect("2026-07-28 stdio", &modern_stdio);
+    let modern_http_map = collect("2026-07-28 http", &modern_http);
+    assert_eq!(modern_stdio_map, modern_http_map);
+
+    for (name, modern_ann) in &modern_stdio_map {
+        assert_eq!(
+            legacy_map.get(name),
+            Some(modern_ann),
+            "annotations for '{name}' differ between 2025-06-18 and 2026-07-28"
+        );
+    }
+
+    for (name, expected) in [
+        (
+            "get_project_info",
+            json!({
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false,
+            }),
+        ),
+        (
+            "find_tools",
+            json!({
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false,
+            }),
+        ),
+        (
+            "list_toolboxes",
+            json!({
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false,
+            }),
+        ),
+        (
+            "create_project",
+            json!({
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false,
+            }),
+        ),
+        (
+            "rename_project",
+            json!({
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": false,
+                "openWorldHint": false,
+            }),
+        ),
+        (
+            "call_tool",
+            json!({
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": false,
+                "openWorldHint": true,
+            }),
+        ),
+    ] {
+        assert_eq!(legacy_map.get(name), Some(&expected), "legacy {name}");
+        assert_eq!(modern_stdio_map.get(name), Some(&expected), "modern {name}");
+    }
+}

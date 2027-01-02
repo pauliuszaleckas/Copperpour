@@ -190,6 +190,201 @@ mod call_tool_policy_catalogue_tests {
         let registered = registered();
         assert!(listed.iter().all(|name| !registered.contains(name)));
     }
+
+    #[test]
+    fn every_tool_and_meta_tool_annotations_match_call_tool_policy() {
+        use crate::router::{modern, tool_annotations};
+        use crate::tools::ToolDef;
+
+        let check =
+            |label: &str,
+             name: &str,
+             annotations: Option<&crate::mcp::protocol::ToolAnnotations>| {
+                let annotations = annotations.unwrap_or_else(|| {
+                    panic!("{label}: '{name}' is missing MCP annotations");
+                });
+                let read_only = annotations
+                    .read_only_hint
+                    .unwrap_or_else(|| panic!("{label}: '{name}' is missing readOnlyHint"));
+                assert!(
+                    annotations.destructive_hint.is_some(),
+                    "{label}: '{name}' is missing destructiveHint"
+                );
+                assert!(
+                    annotations.idempotent_hint.is_some(),
+                    "{label}: '{name}' is missing idempotentHint"
+                );
+                assert!(
+                    annotations.open_world_hint.is_some(),
+                    "{label}: '{name}' is missing openWorldHint"
+                );
+                assert_eq!(
+                    read_only,
+                    is_read_only(name),
+                    "{label}: '{name}' readOnlyHint drifted from the read-only policy"
+                );
+                assert_eq!(
+                    annotations,
+                    &tool_annotations::for_tool(name),
+                    "{label}: '{name}' annotations differ from tool_annotations::for_tool"
+                );
+            };
+
+        for toolset in registry::ALL_TOOLSETS {
+            for def in registry::tools_for(toolset.name).unwrap() {
+                let desc = ToolDef::to_mcp_description(&def);
+                check(toolset.name, &desc.name, desc.annotations.as_ref());
+            }
+        }
+        for reload in [false, true] {
+            for desc in meta_tools::meta_tool_descriptions_for(reload) {
+                check("meta", &desc.name, desc.annotations.as_ref());
+            }
+            for desc in modern::meta_tool_descriptions(reload) {
+                check("modern_meta", &desc.name, desc.annotations.as_ref());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn served_tools_list_emits_annotations_on_legacy_and_modern_protocols() {
+        use crate::mcp::handler::McpHandler;
+        use crate::router::tool_annotations;
+        use crate::tools::ServerConfig;
+        use serde_json::json;
+
+        let handler = McpHandler::new(ServerConfig {
+            eager_toolsets: true,
+            ..Default::default()
+        })
+        .await
+        .expect("initialize handler with all toolsets");
+
+        let legacy = handler
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/list",
+                "params": {}
+            }))
+            .await
+            .expect("legacy tools/list response");
+        let legacy_tools = legacy.result.expect("legacy result")["tools"]
+            .as_array()
+            .expect("legacy tools array")
+            .clone();
+
+        let modern = handler
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/list",
+                "params": {
+                    "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                        "io.modelcontextprotocol/clientCapabilities": {}
+                    }
+                }
+            }))
+            .await
+            .expect("modern tools/list response");
+        let modern_tools = modern.result.expect("modern result")["tools"]
+            .as_array()
+            .expect("modern tools array")
+            .clone();
+
+        assert!(
+            legacy_tools.len() > 300,
+            "legacy count={}",
+            legacy_tools.len()
+        );
+        assert!(
+            modern_tools.len() > 300,
+            "modern count={}",
+            modern_tools.len()
+        );
+
+        for (label, tools) in [("2025-06-18", &legacy_tools), ("2026-07-28", &modern_tools)] {
+            for tool in tools {
+                let name = tool["name"].as_str().expect("tool name");
+                let annotations = tool["annotations"].as_object().unwrap_or_else(|| {
+                    panic!("{label}: '{name}' missing annotations object: {tool}")
+                });
+                for key in [
+                    "readOnlyHint",
+                    "destructiveHint",
+                    "idempotentHint",
+                    "openWorldHint",
+                ] {
+                    assert!(
+                        annotations.get(key).is_some_and(|v| v.is_boolean()),
+                        "{label}: '{name}' missing boolean {key}: {annotations:?}"
+                    );
+                }
+                assert_eq!(
+                    tool["annotations"],
+                    serde_json::to_value(tool_annotations::for_tool(name)).unwrap(),
+                    "{label}: '{name}' annotations mismatch"
+                );
+                assert_eq!(
+                    annotations["readOnlyHint"].as_bool(),
+                    Some(is_read_only(name)),
+                    "{label}: '{name}' readOnlyHint disagrees with the read-only policy"
+                );
+            }
+
+            let find = |target: &str| {
+                tools
+                    .iter()
+                    .find(|tool| tool["name"] == target)
+                    .unwrap_or_else(|| panic!("{label}: missing '{target}'"))
+            };
+            assert_eq!(
+                find("get_project_info")["annotations"]["readOnlyHint"],
+                json!(true)
+            );
+            assert_eq!(
+                find("find_tools")["annotations"]["readOnlyHint"],
+                json!(true)
+            );
+            assert_eq!(
+                find("call_tool")["annotations"]["readOnlyHint"],
+                json!(false)
+            );
+            assert_eq!(
+                find("call_tool")["annotations"]["destructiveHint"],
+                json!(true)
+            );
+            assert_eq!(
+                find("call_tool")["annotations"]["openWorldHint"],
+                json!(true)
+            );
+            assert_eq!(
+                find("rename_project")["annotations"]["readOnlyHint"],
+                json!(false)
+            );
+            assert_eq!(
+                find("rename_project")["annotations"]["destructiveHint"],
+                json!(true)
+            );
+            #[cfg(feature = "jlcpcb")]
+            {
+                let order = &find("generate_jlcpcb_order_link")["annotations"];
+                assert_eq!(order["readOnlyHint"], json!(false));
+                assert_eq!(order["destructiveHint"], json!(true));
+                assert_eq!(order["openWorldHint"], json!(true));
+            }
+        }
+
+        assert!(
+            legacy_tools.iter().any(|t| t["name"] == "load_toolset"),
+            "legacy tools/list must include load_toolset"
+        );
+        assert!(
+            modern_tools.iter().all(|t| t["name"] != "load_toolset"),
+            "modern tools/list must omit load_toolset"
+        );
+    }
 }
 
 mod board_source_catalogue_tests {

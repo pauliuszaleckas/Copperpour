@@ -175,6 +175,7 @@ impl ToolDef {
             name: self.name.to_string(),
             description: self.description.to_string(),
             input_schema: self.input_schema.clone(),
+            annotations: Some(crate::router::tool_annotations::for_tool(self.name)),
         }
     }
 }

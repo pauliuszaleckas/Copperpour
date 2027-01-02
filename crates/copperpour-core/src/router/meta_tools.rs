@@ -92,6 +92,7 @@ pub fn meta_tool_descriptions_for(reload_enabled: bool) -> Vec<McpToolDescriptio
                 },
                 "required": []
             }),
+            annotations: None,
         },
         McpToolDescription {
             name: "list_toolboxes".to_string(),
@@ -107,6 +108,7 @@ pub fn meta_tool_descriptions_for(reload_enabled: bool) -> Vec<McpToolDescriptio
                 "properties": {},
                 "required": []
             }),
+            annotations: None,
         },
         super::find_tools::description(),
         McpToolDescription {
@@ -131,6 +133,7 @@ pub fn meta_tool_descriptions_for(reload_enabled: bool) -> Vec<McpToolDescriptio
                 },
                 "required": ["name"]
             }),
+            annotations: None,
         },
         McpToolDescription {
             name: "call_tool".to_string(),
@@ -148,6 +151,7 @@ pub fn meta_tool_descriptions_for(reload_enabled: bool) -> Vec<McpToolDescriptio
                  call_tool never runs itself or reload_server."
                     .to_string(),
             input_schema: copperpour_tool_api::mcp::handler::call_tool_input_schema(),
+            annotations: None,
         },
         McpToolDescription {
             name: "unload_toolset".to_string(),
@@ -165,6 +169,7 @@ pub fn meta_tool_descriptions_for(reload_enabled: bool) -> Vec<McpToolDescriptio
                 },
                 "required": ["name"]
             }),
+            annotations: None,
         },
         McpToolDescription {
             name: "get_active_toolsets".to_string(),
@@ -176,6 +181,7 @@ pub fn meta_tool_descriptions_for(reload_enabled: bool) -> Vec<McpToolDescriptio
                 "properties": {},
                 "required": []
             }),
+            annotations: None,
         },
         McpToolDescription {
             name: "get_recent_calls".to_string(),
@@ -196,6 +202,7 @@ pub fn meta_tool_descriptions_for(reload_enabled: bool) -> Vec<McpToolDescriptio
                 },
                 "required": []
             }),
+            annotations: None,
         },
         McpToolDescription {
             name: "server_stats".to_string(),
@@ -209,6 +216,7 @@ pub fn meta_tool_descriptions_for(reload_enabled: bool) -> Vec<McpToolDescriptio
                 "properties": {},
                 "required": []
             }),
+            annotations: None,
         },
         McpToolDescription {
             name: "get_installation_info".to_string(),
@@ -232,6 +240,7 @@ pub fn meta_tool_descriptions_for(reload_enabled: bool) -> Vec<McpToolDescriptio
                 },
                 "required": []
             }),
+            annotations: None,
         },
     ];
 
@@ -304,6 +313,7 @@ pub fn meta_tool_descriptions_for(reload_enabled: bool) -> Vec<McpToolDescriptio
                 },
                 "required": []
             }),
+            annotations: None,
         });
         descriptions.push(McpToolDescription {
             name: "discard_pending_reports".to_string(),
@@ -330,6 +340,7 @@ pub fn meta_tool_descriptions_for(reload_enabled: bool) -> Vec<McpToolDescriptio
                 },
                 "required": []
             }),
+            annotations: None,
         });
     }
     #[cfg(unix)]
@@ -354,6 +365,7 @@ pub fn meta_tool_descriptions_for(reload_enabled: bool) -> Vec<McpToolDescriptio
                 },
                 "required": ["confirm"]
             }),
+            annotations: None,
             });
         }
     }
@@ -364,6 +376,9 @@ pub fn meta_tool_descriptions_for(reload_enabled: bool) -> Vec<McpToolDescriptio
     }
     for tool in &mut descriptions {
         crate::tools::close_input_schema(&mut tool.input_schema);
+        tool.annotations = Some(copperpour_tool_api::router::tool_annotations::for_tool(
+            &tool.name,
+        ));
     }
     descriptions
 }

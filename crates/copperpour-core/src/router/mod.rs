@@ -1,4 +1,5 @@
 pub use copperpour_tool_api::router::call_tool_policy;
+pub use copperpour_tool_api::router::tool_annotations;
 mod find_tools;
 pub mod meta_tools;
 pub(crate) mod modern;

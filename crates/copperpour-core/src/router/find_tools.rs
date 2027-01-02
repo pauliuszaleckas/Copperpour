@@ -41,6 +41,7 @@ pub(super) fn description() -> McpToolDescription {
             },
             "required": ["query"]
         }),
+        annotations: None,
     }
 }
 

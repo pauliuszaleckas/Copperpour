@@ -40,7 +40,9 @@
 //! The lists are reviewed by hand. They are not derived from `BoardAccess`,
 //! which says how a tool reaches a board and nothing about files,
 //! configuration or the network, nor from MCP annotations, which describe a
-//! tool to the client and enforce nothing.
+//! tool to the client and enforce nothing. In the other direction, MCP
+//! `ToolAnnotations` (`crate::router::tool_annotations`) derive `readOnlyHint`
+//! from [`READ_ONLY_TOOLS`] and [`READ_ONLY_META_TOOLS`].
 //!
 //! # Adding a tool
 //!
@@ -493,6 +495,12 @@ impl Refusal {
     }
 }
 
+/// Whether `name` is on the audited read-only lists ([`READ_ONLY_TOOLS`] or
+/// [`READ_ONLY_META_TOOLS`]).
+pub fn is_read_only(name: &str) -> bool {
+    READ_ONLY_TOOLS.contains(&name) || READ_ONLY_META_TOOLS.contains(&name)
+}
+
 /// Whether `call_tool` refuses `target`, a tool that exists, given the
 /// operator's `call_tool_allow_writes`. A name on no list is refused like one
 /// of [`OTHER_TOOLS`].
@@ -500,7 +508,7 @@ pub fn refusal(target: &str, allow_writes: bool) -> Option<Refusal> {
     if NEVER_THROUGH_CALL_TOOL.contains(&target) {
         return Some(Refusal::Never);
     }
-    if allow_writes || READ_ONLY_TOOLS.contains(&target) || READ_ONLY_META_TOOLS.contains(&target) {
+    if allow_writes || is_read_only(target) {
         return None;
     }
     Some(Refusal::WritesNotEnabled)

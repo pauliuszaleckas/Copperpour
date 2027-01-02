@@ -126,6 +126,25 @@ pub struct ListToolsResult {
     pub next_cursor: Option<String>,
 }
 
+/// Optional behavioral hints for an MCP tool (`ToolAnnotations` in the MCP spec).
+///
+/// Hints are advisory for MCP clients (for approval prompts and retry policy).
+/// Server-side authorization remains owned by [`crate::router::call_tool_policy`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolAnnotations {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only_hint: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destructive_hint: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotent_hint: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_world_hint: Option<bool>,
+}
+
 /// One tool as seen by the LLM.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -133,6 +152,8 @@ pub struct McpToolDescription {
     pub name: String,
     pub description: String,
     pub input_schema: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotations: Option<ToolAnnotations>,
 }
 
 /// tools/call params
@@ -298,8 +319,76 @@ mod tests {
             name: "get_board_2d_view".into(),
             description: "Render the board.".into(),
             input_schema: serde_json::json!({ "type": "object" }),
+            annotations: None,
         })
         .unwrap();
         assert!(v.get("inputSchema").is_some(), "got {v}");
+        assert!(v.get("annotations").is_none(), "got {v}");
+    }
+
+    #[test]
+    fn tool_annotations_serialize_camel_case_and_omit_none() {
+        let full = serde_json::to_value(ToolAnnotations {
+            title: Some("Get Board".into()),
+            read_only_hint: Some(true),
+            destructive_hint: Some(false),
+            idempotent_hint: Some(true),
+            open_world_hint: Some(false),
+        })
+        .unwrap();
+        assert_eq!(
+            full,
+            serde_json::json!({
+                "title": "Get Board",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false,
+            })
+        );
+
+        let partial = serde_json::to_value(ToolAnnotations {
+            read_only_hint: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(partial, serde_json::json!({ "readOnlyHint": true }));
+    }
+
+    #[test]
+    fn tool_description_round_trips_annotations_and_defaults_missing_to_none() {
+        let annotations = ToolAnnotations {
+            title: None,
+            read_only_hint: Some(false),
+            destructive_hint: Some(true),
+            idempotent_hint: Some(false),
+            open_world_hint: Some(true),
+        };
+        let desc = McpToolDescription {
+            name: "call_tool".into(),
+            description: "Call a tool.".into(),
+            input_schema: serde_json::json!({ "type": "object" }),
+            annotations: Some(annotations.clone()),
+        };
+        let json = serde_json::to_value(&desc).unwrap();
+        assert_eq!(
+            json["annotations"],
+            serde_json::json!({
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": false,
+                "openWorldHint": true,
+            })
+        );
+        let decoded: McpToolDescription = serde_json::from_value(json).unwrap();
+        assert_eq!(decoded.annotations, Some(annotations));
+
+        let legacy: McpToolDescription = serde_json::from_value(serde_json::json!({
+            "name": "old_tool",
+            "description": "Legacy payload.",
+            "inputSchema": { "type": "object" },
+        }))
+        .unwrap();
+        assert_eq!(legacy.annotations, None);
     }
 }

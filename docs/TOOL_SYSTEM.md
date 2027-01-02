@@ -68,7 +68,11 @@ A read-only tool is one that, for every argument it takes, writes no file that
 outlives the call, changes nothing in KiCad, changes no server state a later
 call observes, sends no network request and starts no program that stays
 running. The lists are kept by hand: `BoardAccess` and MCP annotations are not
-consulted. A test fails for a registered tool that is on no list.
+consulted. In the other direction, `tools/list` derives `readOnlyHint` in MCP
+`ToolAnnotations` from these read-only lists (`router/tool_annotations.rs`).
+Tests fail for a registered tool missing from `call_tool_policy` or
+`NON_READ_ONLY_ANNOTATIONS`, or if an emitted `readOnlyHint` disagrees with the
+policy.
 
 ## MCP `2026-07-28`
 
