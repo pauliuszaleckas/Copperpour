@@ -2,7 +2,9 @@
 //! closed contours of lines and arcs (#47), or contours that footprints'
 //! Edge.Cuts lines and arcs close, as a card edge's do. Contours that do not
 //! close exactly, hold an item too small or too far out for KiCad, or cross
-//! are refused before anything is written.
+//! are refused before anything is written. `dxf` reads them from a DXF file.
+
+mod dxf;
 
 use crate::hex::encode_hex;
 use crate::mcp::error::ToolErrorKind;
@@ -84,7 +86,8 @@ pub(crate) fn tool() -> ToolDef {
     tool!(
         "replace_board_outline",
         "Replace the board outline: delete every board-owned shape on Edge.Cuts and draw \
-         the contours given, made of lines and arcs. A contour closes by itself, or its \
+         the contours given, made of lines and arcs, or read from the DXF file 'dxf' names; \
+         give one of the two. A contour closes by itself, or its \
          end meets Edge.Cuts lines and arcs footprints own, as a card edge's, that lead to \
          its start or to another contour's. A dry run, the default, lists what would be \
          deleted and returns a plan_revision; apply with dry_run=false and that \
@@ -95,7 +98,9 @@ pub(crate) fn tool() -> ToolDef {
          cut-out; 'contours' gives each contour's role and the references of the \
          footprints that close it. \
          Edge.Cuts shapes owned by footprints are left alone and counted; those that close \
-         a contour are checked with it. One undoable commit on the board KiCad holds open, \
+         a contour are checked with it. In a DXF file, ends within join_tolerance_mm are \
+         joined, and any entity but LINE, ARC, CIRCLE and LWPOLYLINE is refused by type and \
+         count. One undoable commit on the board KiCad holds open, \
          else the saved file; the outline is read back after the write.",
         json!({
             "type": "object",
@@ -104,7 +109,7 @@ pub(crate) fn tool() -> ToolDef {
                 "contours": {
                     "type": "array",
                     "minItems": 1,
-                    "description": "Contours in mm, each an ordered list of lines and arcs: each primitive's end is the next one's start, and the last one's end the first one's start or the end of an Edge.Cuts line or arc a footprint owns",
+                    "description": "Give either contours or dxf, not both. Contours in mm, each an ordered list of lines and arcs: each primitive's end is the next one's start, and the last one's end the first one's start or the end of an Edge.Cuts line or arc a footprint owns",
                     "items": {
                         "type": "array",
                         "minItems": 1,
@@ -116,6 +121,7 @@ pub(crate) fn tool() -> ToolDef {
                         }
                     }
                 },
+                "dxf": dxf::schema(),
                 "dry_run": {
                     "type": "boolean",
                     "default": true,
@@ -126,7 +132,7 @@ pub(crate) fn tool() -> ToolDef {
                     "description": "Required for apply; exact plan_revision returned by a current dry run"
                 }
             },
-            "required": ["board", "contours"],
+            "required": ["board"],
             "additionalProperties": false
         }),
         |args, ctx| async move { handle_replace_board_outline(args, ctx).await }
@@ -257,8 +263,36 @@ impl Fault {
     }
 }
 
+/// A check's refusal. It names a primitive by its place in `contours`; one
+/// read from a DXF file is named by the entity it came from.
+fn refused(fault: Fault, source: Option<&dxf::Source>) -> CallToolResult {
+    match source {
+        Some(source) => source.fault(fault),
+        None => fault,
+    }
+    .into_result()
+}
+
 fn primitive_field(at: (usize, usize)) -> String {
     format!("contours[{}][{}]", at.0, at.1)
+}
+
+/// The contours to draw, and where they came from when `dxf` gives them.
+fn requested_contours(
+    args: &Value,
+) -> Result<(Vec<Vec<Primitive>>, Option<dxf::Source>), CallToolResult> {
+    match (!args["contours"].is_null(), !args["dxf"].is_null()) {
+        (true, true) => Err(
+            Fault::new("contours", "provide either 'contours' or 'dxf', not both").into_result(),
+        ),
+        (false, false) => {
+            Err(Fault::new("contours", "either 'contours' or 'dxf' is required").into_result())
+        }
+        (true, false) => parse_contours(&args["contours"])
+            .map(|contours| (contours, None))
+            .map_err(Fault::into_result),
+        (false, true) => dxf::read(&args["dxf"]).map(|(contours, source)| (contours, Some(source))),
+    }
 }
 
 fn parse_contours(value: &Value) -> Result<Vec<Vec<Primitive>>, Fault> {
@@ -400,8 +434,9 @@ fn check_contours(
     contours: &[Vec<Primitive>],
     edges: &[FootprintEdge],
     curves: &[FootprintCurve],
+    either_way: bool,
 ) -> Result<Checked, Fault> {
-    let loops = close_contours(contours, edges, curves)?;
+    let loops = close_contours(contours, edges, curves, either_way)?;
     check_footprint_sizes(&loops, edges)?;
     let chords = chords(&loops.primitives);
     check_crossings(&loops, &chords, edges)?;
@@ -513,7 +548,8 @@ fn check_footprint_sizes(loops: &Loops, edges: &[FootprintEdge]) -> Result<(), F
 }
 
 /// Each primitive ends exactly where the next one starts. KiCad would bridge
-/// a gap of up to 0.01 mm (`DEFAULT_CHAINING_EPSILON_MM`); this tool closes none.
+/// a gap of up to 0.01 mm (`DEFAULT_CHAINING_EPSILON_MM`); this tool closes
+/// one only between ends read from a DXF file, before this check.
 /// How a contour closes is [`close_contours`]'s.
 fn check_joints(contours: &[Vec<Primitive>]) -> Result<(), Fault> {
     for (i, contour) in contours.iter().enumerate() {
@@ -572,13 +608,17 @@ fn piece_name(piece: Piece, edges: &[FootprintEdge]) -> String {
 /// lines and arcs, each starting exactly where the last ends, to its own start
 /// or to another such contour's, which goes on in turn, as KiCad chains a
 /// footprint's Edge.Cuts that do not close into the board outline
-/// (`BuildBoardPolygonOutlines`). At every point exactly one way may go on,
-/// and no footprint's Edge.Cuts curve may end there: KiCad chains a curve by
-/// its ends as it chains a line or arc, and this tool follows no curve.
+/// (`BuildBoardPolygonOutlines`). With `either_way`, for contours read from a
+/// DXF file, whose lines have no meaningful direction, another contour may also
+/// be entered at its end and followed back to its start. At every point exactly
+/// one way may go on, and no footprint's Edge.Cuts curve may end there: KiCad
+/// chains a curve by its ends as it chains a line or arc, and this tool follows
+/// no curve.
 fn close_contours(
     contours: &[Vec<Primitive>],
     edges: &[FootprintEdge],
     curves: &[FootprintCurve],
+    either_way: bool,
 ) -> Result<Loops, Fault> {
     let start = |i: usize| contours[i][0].start();
     let end = |i: usize| contours[i][contours[i].len() - 1].end();
@@ -590,22 +630,33 @@ fn close_contours(
             continue;
         }
         let (mut primitives, mut pieces) = (Vec::new(), Vec::new());
-        let mut current = first;
+        let (mut current, mut backwards) = (first, false);
         loop {
             placed[current] = true;
-            primitives.extend(contours[current].iter().copied());
-            pieces.extend((0..contours[current].len()).map(|j| Piece::Drawn(current, j)));
+            let drawn = 0..contours[current].len();
+            if backwards {
+                let reversed = contours[current].iter().rev();
+                primitives.extend(reversed.map(|primitive| primitive.reversed()));
+                pieces.extend(drawn.rev().map(|j| Piece::Drawn(current, j)));
+            } else {
+                primitives.extend(contours[current].iter().copied());
+                pieces.extend(drawn.map(|j| Piece::Drawn(current, j)));
+            }
             if closes(&contours[current]) {
                 break;
             }
-            let mut at = end(current);
+            let (mut at, side) = if backwards {
+                (start(current), "start")
+            } else {
+                (end(current), "end")
+            };
             let mut from_footprint = false;
             let next = loop {
                 if let Some(curve) = curves.iter().find(|curve| curve.ends.contains(&at)) {
                     return Err(Fault::new(
                         format!("contours[{current}]"),
                         format!(
-                            "on the way on from its end, {}'s Edge.Cuts curve {} ends at {}; \
+                            "on the way on from its {side}, {}'s Edge.Cuts curve {} ends at {}; \
                              KiCad chains a curve there as it chains a line or arc, and this \
                              tool follows only lines and arcs",
                             curve.reference,
@@ -620,9 +671,15 @@ fn close_contours(
                             && (edges[k].geometry.start() == at || edges[k].geometry.end() == at)
                     })
                     .collect();
-                // A contour goes on into footprints' Edge.Cuts first.
+                // A contour goes on into footprints' Edge.Cuts first. The
+                // loop closes at the first contour's start, and no contour
+                // already in a loop is entered from its end.
                 let contour_ways: Vec<usize> = (0..contours.len())
-                    .filter(|&k| from_footprint && !closes(&contours[k]) && start(k) == at)
+                    .filter(|&k| {
+                        from_footprint
+                            && !closes(&contours[k])
+                            && (start(k) == at || either_way && !placed[k] && end(k) == at)
+                    })
                     .collect();
                 match (edge_ways.as_slice(), contour_ways.as_slice()) {
                     (&[k], []) => {
@@ -639,15 +696,22 @@ fn close_contours(
                         from_footprint = true;
                     }
                     ([], &[k]) => break k,
-                    ([], []) if !from_footprint => return Err(open_end(contours, edges, current)),
+                    ([], []) if !from_footprint => {
+                        return Err(open_end(contours, edges, current, backwards));
+                    }
                     ([], []) => {
                         return Err(Fault::new(
                             format!("contours[{current}]"),
                             format!(
-                                "from its end, footprints' Edge.Cuts lead to {}, where no open \
-                                 contour starts and no other Edge.Cuts line or arc of a \
+                                "from its {side}, footprints' Edge.Cuts lead to {}, where no \
+                                 open contour {} and no other Edge.Cuts line or arc of a \
                                  footprint ends",
-                                point_text(at)
+                                point_text(at),
+                                if either_way {
+                                    "starts or ends"
+                                } else {
+                                    "starts"
+                                }
                             ),
                         ));
                     }
@@ -660,7 +724,7 @@ fn close_contours(
                         return Err(Fault::new(
                             format!("contours[{current}]"),
                             format!(
-                                "more than one way goes on from its end: {} all meet at {}",
+                                "more than one way goes on from its {side}: {} all meet at {}",
                                 ways.join(", "),
                                 point_text(at)
                             ),
@@ -671,7 +735,7 @@ fn close_contours(
             if next == first {
                 break;
             }
-            current = next;
+            (current, backwards) = (next, start(next) != at);
         }
         loops.primitives.push(primitives);
         loops.pieces.push(pieces);
@@ -680,8 +744,14 @@ fn close_contours(
 }
 
 /// The refusal of a contour whose end no footprint's Edge.Cuts line or arc
-/// meets, naming the nearest end one has.
-fn open_end(contours: &[Vec<Primitive>], edges: &[FootprintEdge], i: usize) -> Fault {
+/// meets, naming the nearest end one has. A contour followed `backwards` is
+/// left open at its start.
+fn open_end(
+    contours: &[Vec<Primitive>],
+    edges: &[FootprintEdge],
+    i: usize,
+    backwards: bool,
+) -> Fault {
     let (end, start) = (
         contours[i][contours[i].len() - 1].end(),
         contours[i][0].start(),
@@ -692,17 +762,22 @@ fn open_end(contours: &[Vec<Primitive>], edges: &[FootprintEdge], i: usize) -> F
         point_text(start),
         mm_text(kicad_length(end, start))
     );
+    let (open, there) = if backwards {
+        (start, "at its start")
+    } else {
+        (end, "there")
+    };
     let nearest = edges
         .iter()
         .flat_map(|edge| [(edge, edge.geometry.start()), (edge, edge.geometry.end())])
-        .min_by_key(|&(_, point)| kicad_length(end, point));
+        .min_by_key(|&(_, point)| kicad_length(open, point));
     if let Some((edge, point)) = nearest {
         reason.push_str(&format!(
-            "; no Edge.Cuts line or arc of a footprint ends there, the nearest end being {} at \
+            "; no Edge.Cuts line or arc of a footprint ends {there}, the nearest end being {} at \
              {}, {} mm away",
             edge_name(edge),
             point_text(point),
-            mm_text(kicad_length(end, point))
+            mm_text(kicad_length(open, point))
         ));
     }
     Fault::new(format!("{}.start", primitive_field((i, 0))), reason)
@@ -1284,6 +1359,7 @@ fn plan_body(
     existing: &EdgeCuts,
     revision: &str,
     dry_run: bool,
+    source: Option<&dxf::Source>,
 ) -> serde_json::Map<String, Value> {
     let count = |contour: &[Primitive], arcs: bool| {
         contour
@@ -1321,7 +1397,12 @@ fn plan_body(
         "footprint_edge_cuts_count": existing.footprint_shapes,
     });
     match body {
-        Value::Object(map) => map,
+        Value::Object(mut map) => {
+            if let Some(source) = source {
+                map.insert("dxf".to_string(), source.report.clone());
+            }
+            map
+        }
         _ => unreachable!("json! of an object"),
     }
 }
@@ -1476,16 +1557,20 @@ async fn handle_replace_board_outline(
             "Apply requires the plan revision returned by a current dry run.",
         ));
     }
-    let contours = match parse_contours(&args["contours"]) {
-        Ok(contours) => contours,
-        Err(fault) => return Ok(fault.into_result()),
+    let (contours, source) = match requested_contours(args) {
+        Ok(requested) => requested,
+        Err(refusal) => return Ok(refusal),
     };
     if let Err(fault) = check_primitives(&contours) {
-        return Ok(fault.into_result());
+        return Ok(refused(fault, source.as_ref()));
     }
 
-    let (live_path, live_contours, live_expected) =
-        (board_path.clone(), contours.clone(), expected.clone());
+    let (live_path, live_contours, live_source, live_expected) = (
+        board_path.clone(),
+        contours.clone(),
+        source.clone(),
+        expected.clone(),
+    );
     let mut capture = ToolFailureCapture::Default;
     let attempt = attempt_ipc_write_in(
         ctx,
@@ -1497,6 +1582,7 @@ async fn handle_replace_board_outline(
                 document,
                 &live_path,
                 &live_contours,
+                live_source.as_ref(),
                 live_expected.as_deref().filter(|_| !dry_run),
                 &mut capture,
             )?;
@@ -1511,6 +1597,7 @@ async fn handle_replace_board_outline(
             let result = replace_in_file(
                 &board_path,
                 &contours,
+                source.as_ref(),
                 expected.as_deref().filter(|_| !dry_run),
                 &reason,
                 &mut capture,
@@ -1530,6 +1617,7 @@ fn replace_live(
     document: kiapi::common::types::DocumentSpecifier,
     board_path: &Path,
     contours: &[Vec<Primitive>],
+    source: Option<&dxf::Source>,
     expected: Option<&str>,
     capture: &mut ToolFailureCapture,
 ) -> anyhow::Result<CallToolResult> {
@@ -1542,12 +1630,20 @@ fn replace_live(
         contours,
         &existing.footprint_edges,
         &existing.footprint_curves,
+        source.is_some(),
     ) {
         Ok(checked) => checked,
-        Err(fault) => return Ok(fault.into_result()),
+        Err(fault) => return Ok(refused(fault, source)),
     };
     let revision = plan_revision(board_path, "ipc", &before, &existing, contours)?;
-    let mut body = plan_body(contours, &checked, &existing, &revision, expected.is_none());
+    let mut body = plan_body(
+        contours,
+        &checked,
+        &existing,
+        &revision,
+        expected.is_none(),
+        source,
+    );
     body.insert("source".to_string(), json!("ipc"));
     let Some(expected) = expected else {
         return Ok(CallToolResult::json(&body));
@@ -1640,6 +1736,7 @@ fn replace_live(
 fn replace_in_file(
     board_path: &Path,
     contours: &[Vec<Primitive>],
+    source: Option<&dxf::Source>,
     expected: Option<&str>,
     reason: &NoLiveBoard,
     capture: &mut ToolFailureCapture,
@@ -1653,12 +1750,20 @@ fn replace_in_file(
         contours,
         &existing.footprint_edges,
         &existing.footprint_curves,
+        source.is_some(),
     ) {
         Ok(checked) => checked,
-        Err(fault) => return Ok(fault.into_result()),
+        Err(fault) => return Ok(refused(fault, source)),
     };
     let revision = plan_revision(board_path, "file", &content, &existing, contours)?;
-    let mut body = plan_body(contours, &checked, &existing, &revision, expected.is_none());
+    let mut body = plan_body(
+        contours,
+        &checked,
+        &existing,
+        &revision,
+        expected.is_none(),
+        source,
+    );
     body.insert("source".to_string(), json!("file"));
     body.insert("fallback_reason".to_string(), reason.evidence());
     let Some(expected) = expected else {
@@ -1791,7 +1896,7 @@ mod tests {
     fn closed_through(contours: Value, edges: &[FootprintEdge]) -> Result<Checked, Fault> {
         let contours = parse_contours(&contours)?;
         check_primitives(&contours)?;
-        check_contours(&contours, edges, &[])
+        check_contours(&contours, edges, &[], false)
     }
 
     fn refusal(contours: Value) -> Fault {
@@ -1998,6 +2103,94 @@ mod tests {
             fault.reason.contains(
                 "J1's Edge.Cuts line J1-1, J3's Edge.Cuts line J3-0 all meet at (20, 50)"
             ),
+            "{}",
+            fault.reason
+        );
+    }
+
+    /// The 100 x 50 board around tongues on its top and bottom edges, the
+    /// second contour drawn the other way round to the first.
+    fn around_two_tongues_drawn_against_each_other() -> Vec<Vec<Primitive>> {
+        let second = json!([
+            line((30.0, 0.0), (0.0, 0.0)),
+            line((0.0, 0.0), (0.0, 50.0)),
+            line((0.0, 50.0), (20.0, 50.0))
+        ]);
+        parse_contours(&json!([
+            [
+                line((80.0, 50.0), (100.0, 50.0)),
+                line((100.0, 50.0), (100.0, 0.0)),
+                line((100.0, 0.0), (70.0, 0.0))
+            ],
+            backwards(&second)
+        ]))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_contour_followed_backwards_keeps_each_primitives_name() {
+        let contours = around_two_tongues_drawn_against_each_other();
+        let mut edges = tongue("J1", 20.0, 80.0, 50.0, 5.0);
+        edges.extend(tongue("J2", 30.0, 70.0, 0.0, -5.0));
+        close_contours(&contours, &edges, &[], false).expect_err("followed only as drawn");
+
+        let loops = close_contours(&contours, &edges, &[], true).unwrap();
+        assert_eq!(loops.pieces.len(), 1);
+        assert_eq!(
+            loops.pieces[0][6..9],
+            [Piece::Drawn(1, 2), Piece::Drawn(1, 1), Piece::Drawn(1, 0)]
+        );
+        for (&primitive, &piece) in loops.primitives[0].iter().zip(&loops.pieces[0]) {
+            if let Piece::Drawn(i, j) = piece {
+                let drawn = contours[i][j];
+                let followed = if i == 0 { drawn } else { drawn.reversed() };
+                assert_eq!(primitive, followed, "contours[{i}][{j}]");
+            }
+        }
+
+        // With J1 gone, the second contour's start is the end left open.
+        edges.drain(..3);
+        let fault = close_contours(&contours, &edges, &[], true).expect_err("nothing at (20, 50)");
+        assert_eq!(fault.field, "contours[1][0].start");
+        assert!(
+            fault
+                .reason
+                .contains("no Edge.Cuts line or arc of a footprint ends at its start"),
+            "{}",
+            fault.reason
+        );
+    }
+
+    #[test]
+    fn a_fork_onto_a_contour_followed_backwards_is_refused() {
+        let contours = parse_contours(&json!([
+            around_a_tongue(),
+            [line((10.0, 60.0), (20.0, 55.0))]
+        ]))
+        .unwrap();
+        let edges = tongue("J1", 20.0, 80.0, 50.0, 5.0);
+        let fault = close_contours(&contours, &edges, &[], true).expect_err("two ways on");
+        assert_eq!(fault.field, "contours[0]");
+        assert!(
+            fault
+                .reason
+                .contains("J1's Edge.Cuts line J1-0, contours[1] all meet at (20, 55)"),
+            "{}",
+            fault.reason
+        );
+    }
+
+    /// A footprint's line of no length leads the first contour back to its own
+    /// end. Entering it there would end the loop short of its start.
+    #[test]
+    fn a_contour_already_in_the_loop_is_not_entered_from_its_end() {
+        let contours = parse_contours(&json!([around_a_tongue()])).unwrap();
+        let edges = footprint("J1", json!([line((20.0, 50.0), (20.0, 50.0))]));
+        let fault = close_contours(&contours, &edges, &[], true).expect_err("the loop is open");
+        assert!(
+            fault
+                .reason
+                .contains("lead to (20, 50), where no open contour starts or ends"),
             "{}",
             fault.reason
         );
@@ -2666,6 +2859,234 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&board).unwrap(), BOARD);
     }
 
+    // ─── From a DXF file ─────────────────────────────────────────────────────
+
+    /// The board whose Edge.Cuts KiCad plotted to the two `edge_stitching_*.dxf`
+    /// (`dxf_outline/README.md`).
+    const PLOTTED: &str =
+        include_str!("../../../copperpour-core/tests/fixtures/edge_stitching_kicad10.kicad_pcb");
+
+    fn dxf_fixture(name: &str) -> String {
+        format!(
+            "{}/../copperpour-core/tests/fixtures/dxf_outline/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        )
+    }
+
+    /// Plotted in millimetres or in inches, the drawing puts back every line
+    /// and arc of the board's own outline to the nanometre.
+    #[tokio::test]
+    async fn a_dxf_kicad_plotted_draws_the_outline_it_was_plotted_from() {
+        for (file, units) in [
+            ("edge_stitching_mm.dxf", "mm"),
+            ("edge_stitching_in.dxf", "in"),
+        ] {
+            let (_dir, board) = board_file(PLOTTED);
+            let mut args = json!({
+                "board": board,
+                "dxf": { "path": dxf_fixture(file), "layer": "Edge.Cuts" }
+            });
+            let plan = body(&call(args.clone(), &file_ctx()).await);
+            assert_eq!(plan["replaced_count"], 13, "{plan}");
+            let roles: Vec<&Value> = plan["contours"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|contour| &contour["role"])
+                .collect();
+            assert_eq!(roles, ["outline", "cutout", "cutout"], "{plan}");
+            assert_eq!(
+                (
+                    &plan["x_min"],
+                    &plan["y_min"],
+                    &plan["x_max"],
+                    &plan["y_max"]
+                ),
+                (&json!(100.0), &json!(50.0), &json!(160.0), &json!(90.0))
+            );
+            assert_eq!(
+                plan["dxf"],
+                json!({
+                    "units": units,
+                    "skipped_paper_space_count": 0,
+                    "skipped_layers": [{ "layer": "F.Fab", "count": 1 }],
+                    "largest_gap_closed_mm": 0.0
+                })
+            );
+            assert_eq!(std::fs::read_to_string(&board).unwrap(), PLOTTED);
+
+            args["dry_run"] = json!(false);
+            args["expected_plan_revision"] = plan["plan_revision"].clone();
+            let applied = body(&call(args, &file_ctx()).await);
+            assert_eq!(applied["readback_verified"], true, "{applied}");
+            assert_eq!(applied["dxf"], plan["dxf"]);
+            let written = read_edge_cuts(&std::fs::read_to_string(&board).unwrap());
+            assert_eq!(written.shapes.len(), 18);
+            let original = read_edge_cuts(PLOTTED);
+            let plotted: Vec<Primitive> =
+                original.shapes.iter().filter_map(|s| s.geometry).collect();
+            assert_eq!(plotted.len(), 12);
+            for primitive in plotted {
+                assert!(
+                    written
+                        .shapes
+                        .iter()
+                        .filter_map(|shape| shape.geometry)
+                        .any(|read| same_shape(&primitive, &read)),
+                    "{file} lacks {primitive:?}"
+                );
+            }
+        }
+    }
+
+    /// Without a layer the plot holds J1's drill circle twice, on Edge.Cuts
+    /// and on F.Fab. The checks `contours` meets refuse that, naming the
+    /// entities and not a place in an argument the caller never gave.
+    #[tokio::test]
+    async fn a_served_dxf_the_checks_refuse_is_named_by_its_entities() {
+        let (_dir, board) = board_file(PLOTTED);
+        let (is_error, answer, _) = crate::test_support::served_tool(
+            "replace_board_outline",
+            json!({ "board": board, "dxf": { "path": dxf_fixture("edge_stitching_mm.dxf") } }),
+        )
+        .await;
+        assert!(is_error, "{answer}");
+        assert_eq!(answer["error"]["kind"], "invalid_argument", "{answer}");
+        assert_eq!(answer["error"]["field"], "dxf.path", "{answer}");
+        let reason = answer["error"]["reason"].as_str().unwrap();
+        assert!(reason.starts_with("the CIRCLE at line "), "{reason}");
+        assert!(
+            reason.contains("crosses or touches the CIRCLE at line "),
+            "{reason}"
+        );
+        assert!(!reason.contains("contours["), "{reason}");
+        assert_eq!(std::fs::read_to_string(&board).unwrap(), PLOTTED);
+    }
+
+    /// The edge `OPEN_OUTLINE` lacks, drawn in a DXF: MECH1's Edge.Cuts close
+    /// it as they close `contours`.
+    #[tokio::test]
+    async fn a_dxf_left_open_closes_through_a_footprints_edge_cuts() {
+        let (dir, board) = board_file(OPEN_OUTLINE);
+        let edge = "0 SECTION 2 ENTITIES 0 LINE 10 170 20 -53 11 170 21 -147 0 ENDSEC 0 EOF";
+        let path = dir.path().join("edge.dxf");
+        std::fs::write(&path, edge.replace(' ', "\n")).unwrap();
+        let args = json!({ "board": board, "dxf": { "path": path, "units": "mm" } });
+        let plan = body(&call(args, &file_ctx()).await);
+        assert_eq!(
+            plan["contours"],
+            json!([{"role": "outline", "line_count": 1, "arc_count": 0, "references": ["MECH1"]}]),
+            "{plan}"
+        );
+    }
+
+    /// `OPEN_OUTLINE` without MECH1's left edge too, from (30, 147) to (30, 53).
+    fn open_both_sides() -> String {
+        let uuid = OPEN_OUTLINE
+            .find("876785a4-af86-4a3f-b4c0-c352feb0489b")
+            .unwrap();
+        let block = OPEN_OUTLINE[..uuid].rfind("(fp_line").unwrap();
+        let (from, to) = find_block_with_leading_whitespace(OPEN_OUTLINE, block).unwrap();
+        format!("{}{}", &OPEN_OUTLINE[..from], &OPEN_OUTLINE[to..])
+    }
+
+    /// A DXF line has no meaningful direction: drawn the other way round, the
+    /// second of two open contours plans and applies as it does drawn the same
+    /// way. Given in `contours`, it is followed only as drawn.
+    #[tokio::test]
+    async fn a_dxf_line_drawn_the_other_way_round_still_closes() {
+        let (dir, board) = board_file(&open_both_sides());
+        let right = "LINE 10 170 20 -53 11 170 21 -147";
+        let mut plans = Vec::new();
+        for (name, left) in [
+            ("same.dxf", "LINE 10 30 20 -147 11 30 21 -53"),
+            ("reversed.dxf", "LINE 10 30 20 -53 11 30 21 -147"),
+        ] {
+            let text = format!("0 SECTION 2 ENTITIES 0 {right} 0 {left} 0 ENDSEC 0 EOF");
+            let path = dir.path().join(name);
+            std::fs::write(&path, text.replace(' ', "\n")).unwrap();
+            let args = json!({ "board": board, "dxf": { "path": path, "units": "mm" } });
+            let mut plan = body(&call(args.clone(), &file_ctx()).await);
+            let side = json!({"role": "outline", "line_count": 1, "arc_count": 0, "references": ["MECH1"]});
+            assert_eq!(plan["contours"], json!([side, side]), "{name}: {plan}");
+            let revision = plan.as_object_mut().unwrap().remove("plan_revision");
+            plans.push((plan, args, revision.unwrap()));
+        }
+        assert_eq!(plans[0].0, plans[1].0);
+
+        let (_, mut args, revision) = plans.pop().unwrap();
+        args["dry_run"] = json!(false);
+        args["expected_plan_revision"] = revision;
+        let applied = body(&call(args, &file_ctx()).await);
+        assert_eq!(applied["readback_verified"], true, "{applied}");
+
+        let given = json!([right_edge()[0], [line((30.0, 53.0), (30.0, 147.0))]]);
+        std::fs::write(&board, open_both_sides()).unwrap();
+        let result = call(json!({"board": board, "contours": given}), &file_ctx()).await;
+        assert!(result.is_error);
+        let refusal = body(&result);
+        assert!(
+            refusal["error"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("lead to (30, 147), where no open contour starts and no other"),
+            "{refusal}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dxf_changed_after_the_dry_run_writes_nothing() {
+        let (dir, board) = board_file(PLOTTED);
+        let drawing = std::fs::read_to_string(dxf_fixture("edge_stitching_mm.dxf")).unwrap();
+        let in_mm = "$INSUNITS\n  70\n4\n";
+        assert!(drawing.contains(in_mm));
+        let path = dir.path().join("outline.dxf");
+        std::fs::write(&path, &drawing).unwrap();
+        let mut args = json!({ "board": board, "dxf": { "path": path, "layer": "Edge.Cuts" } });
+        let plan = body(&call(args.clone(), &file_ctx()).await);
+
+        std::fs::write(&path, drawing.replace(in_mm, "$INSUNITS\n  70\n5\n")).unwrap();
+        args["dry_run"] = json!(false);
+        args["expected_plan_revision"] = plan["plan_revision"].clone();
+        let result = call(args, &file_ctx()).await;
+        assert!(result.is_error);
+        assert_eq!(body(&result)["error"]["kind"], "stale_target");
+        assert_eq!(std::fs::read_to_string(&board).unwrap(), PLOTTED);
+    }
+
+    #[tokio::test]
+    async fn a_missing_dxf_and_a_doubled_or_absent_source_write_nothing() {
+        let (dir, board) = board_file(BOARD);
+        let missing = json!({ "path": dir.path().join("missing.dxf") });
+        let contours = json!([rectangle(0.0, 0.0, 10.0, 10.0)]);
+        for (args, kind, text) in [
+            (
+                json!({ "dxf": missing }),
+                "file_not_found",
+                "could not be read",
+            ),
+            (
+                json!({ "dxf": missing, "contours": contours }),
+                "invalid_argument",
+                "either 'contours' or 'dxf', not both",
+            ),
+            (
+                json!({}),
+                "invalid_argument",
+                "either 'contours' or 'dxf' is required",
+            ),
+        ] {
+            let mut args = args;
+            args["board"] = json!(board);
+            let result = call(args, &file_ctx()).await;
+            assert!(result.is_error);
+            let body = body(&result);
+            assert_eq!(body["error"]["kind"], kind, "{body}");
+            assert!(body["message"].as_str().unwrap().contains(text), "{body}");
+        }
+        assert_eq!(std::fs::read_to_string(&board).unwrap(), BOARD);
+    }
+
     /// The boxes KiCad 10.0.8 gives MECH1's outline and its cut-out once it
     /// has read each board (`footprint_outline_kicad10/README.md`, *Oracle*).
     /// The outline is symmetric about MECH1's origin and the cut-out is not,
@@ -2740,6 +3161,7 @@ mod tests {
             &contours,
             &footprints.footprint_edges,
             &footprints.footprint_curves,
+            false,
         )
         .expect_err("the curve meets the way on");
         assert_eq!(fault.field, "contours[0]");
@@ -2772,6 +3194,7 @@ mod tests {
                 &contours,
                 &footprints.footprint_edges,
                 &footprints.footprint_curves,
+                false,
             )
             .expect_err("the elliptical arc meets the way on");
             assert!(
