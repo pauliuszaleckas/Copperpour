@@ -1315,19 +1315,20 @@ async fn refusal_to_write(
 }
 
 /// Why a DRC of `board` cannot be read as checked by its custom rules, with
-/// `rules` the read of its `.kicad_dru` made before the run. `None` when there
+/// `rules` the read of its `.kicad_dru` made before the run and `path` the
+/// file to name, the project's when `board` is a copy. `None` when there
 /// is no such file, when [`check_rules`] finds no fault in it, or when KiCad
 /// loads it all the same: the check also faults text that KiCad accepts, such
 /// as a text variable, so [`kicad_verdict`] has the last word. With
 /// `skip_creepage`, the run left the creepage constraints out, and so does the
 /// probe.
-pub(super) async fn rules_not_loaded(
+pub async fn rules_not_loaded(
     cli: &str,
     board: &Path,
+    path: &Path,
     rules: std::io::Result<Vec<u8>>,
     skip_creepage: bool,
 ) -> Option<String> {
-    let path = sibling_custom_rules_path(board);
     let unknown = |reason: String| {
         Some(format!(
             "this result cannot be read as checked by the custom rules in '{}': {reason}",

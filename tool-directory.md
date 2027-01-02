@@ -2632,12 +2632,13 @@ Files already in `output_dir` or its `gerbers` folder that the run did not write
 Board pre-flight before ordering: checks outline, the minimum track width set in the board's `.kicad_pro` against the fab's (a warning when it cannot be read), footprints, routing evidence, and complete DRC results.
 Returns the verdict first and up to `limit` issues (default 50) with `issues_count`; optional `output` writes them all.
 The DRC summary names the checks KiCad's report lists as ignored.
+It is never `READY` when KiCad did not load the `.kicad_dru`; an issue names the faults found in the file.
 `fab_house` matches in any case; one without a profile of its own uses the generic profile's minimum track width, and `summary` says so.
 
 #### `generate_jlcpcb_order_link`
 Upload the JLCPCB package (Gerbers, drills, and for assembly an EasyEDA-format BOM and CPL) to JLCPCB through EasyEDA's order endpoint and return the quote link JLCPCB gives, which opens with the files loaded after a JLCPCB login.
 DRC checks the exported board before upload unless skipped.
-An incomplete package, a DRC execution failure, missing unconnected-item evidence, DRC errors, or an unmeasurable outline returns `plan_blocked` with `upload_outcome: not_sent`.
+An incomplete package, a DRC execution failure, missing unconnected-item evidence, DRC errors, custom rules that KiCad did not load, or an unmeasurable outline returns `plan_blocked` with `upload_outcome: not_sent`.
 Local export and staging can run before the refusal.
 A PCB-only order of a missing board, or an assembly order of a missing schematic or CPL correction policy file, returns `file_not_found` before anything is exported.
 An upload request that fails before sending returns `handler_error` with `upload_outcome: not_sent`; files sent, or possibly sent, without a usable link return `mutation_outcome_uncertain` with `order_id`: inspect before retrying.

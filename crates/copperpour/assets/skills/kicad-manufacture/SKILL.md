@@ -90,8 +90,8 @@ The current handler checks only:
 - the minimum track width set in the project file beside the board against its
   built-in fab profile, with a warning when it cannot read one;
 - the coarse case where several nets exist but no routed tracks exist; and
-- direct `kicad-cli` DRC evidence, which must be available and complete for a
-  `READY` verdict.
+- direct `kicad-cli` DRC evidence, which must be available, complete and run
+  with the project's custom rules file loaded for a `READY` verdict.
 
 Read `verdict`, `issues`, and `drc` together. A null or incomplete `drc`, a
 `NOT READY` verdict, or an unadjudicated issue blocks release.
@@ -206,8 +206,9 @@ generate_jlcpcb_order_link(board, schematic?, include_assembly?, quantity?, thic
 It writes the JLCPCB package as above, runs DRC on the exported board, and
 uploads the Gerbers (and, with assembly, the BOM and CPL) to JLCPCB through
 EasyEDA's order endpoint. That sends the design to a third party, so call it
-only on the user's request. It orders and pays nothing. A DRC error refuses the
-upload; pass `skip_drc` only when the user has reviewed and waived the errors.
+only on the user's request. It orders and pays nothing. A DRC error, or a
+custom rules file KiCad did not load, refuses the upload; pass `skip_drc` only
+when the user has reviewed and waived it.
 The BOM sends each part's `LCSC`, `MPN` and `Manufacturer` fields, so fill them
 first.
 

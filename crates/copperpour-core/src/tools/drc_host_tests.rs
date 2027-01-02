@@ -3018,3 +3018,114 @@ async fn served_drc_says_when_the_custom_rules_cannot_be_checked() {
     assert!(said.contains("the file could not be read"), "{said}");
     assert_eq!(body["outcome"]["status"], "partial", "{body}");
 }
+
+/// A board that is READY with [`rules_cli`] is not when KiCad did not load its
+/// rules file, or nobody can read it.
+#[cfg(unix)]
+#[tokio::test]
+async fn served_validation_is_not_ready_when_kicad_did_not_load_the_custom_rules() {
+    const BOARD: &str = include_str!("../../tests/fixtures/specctra_two_resistors.kicad_pcb");
+    const PROJECT: &str = r#"{"board":{"design_settings":{"rules":{"min_track_width":0.2}}},"text_variables":{"GAP":"1mm"}}"#;
+    let loaded = "(version 1)\n(rule \"var\"\n  (constraint clearance (min ${GAP})))\n";
+    let validate = "validate_for_manufacturing";
+    let (ready, runs, _dir, _seen) =
+        checked_beside(validate, BOARD, loaded, Some(PROJECT), json!({})).await;
+    assert_eq!(ready["verdict"], "READY", "{ready}");
+    assert_eq!(runs, 2, "the check and one probe");
+
+    let (body, _runs, dir, seen) =
+        checked_beside(validate, BOARD, DROPPED_RULES, Some(PROJECT), json!({})).await;
+    assert_eq!(body["verdict"], "NOT READY", "{body}");
+    assert_eq!(body["issues_count"], 1, "{body}");
+    assert_eq!(body["issues"][0]["severity"], "error");
+    let said = body["issues"][0]["issue"].as_str().unwrap();
+    let rules = dir.path().join("clock.kicad_dru");
+    assert!(said.contains(&rules.display().to_string()), "{said}");
+    assert!(
+        said.contains("rule 'typo', line 2: 'clearanse' is not a constraint type"),
+        "{said}"
+    );
+
+    std::fs::remove_file(&rules).unwrap();
+    std::fs::create_dir(&rules).unwrap();
+    let board = dir.path().join("clock.kicad_pcb");
+    let body = call(validate, &board, "", &rules_cli(seen.path()), json!({})).await;
+    assert_eq!(body["verdict"], "NOT READY", "{body}");
+    let said = body["issues"][0]["issue"].as_str().unwrap();
+    assert!(said.contains("the file could not be read"), "{said}");
+}
+
+/// The order gate refuses rules KiCad dropped before any request, naming the
+/// project's file and not the staged copy DRC ran on; `skip_drc`, rules KiCad
+/// loads and no rules at all upload as before.
+#[cfg(all(unix, feature = "jlcpcb"))]
+#[tokio::test]
+async fn served_order_refuses_custom_rules_kicad_did_not_load() {
+    use copperpour_tools_fab::order_test_support::{
+        ORDER_BOARD, ORDER_ENDPOINT, board_files_cli, endpoint_responding,
+    };
+    use std::sync::atomic::Ordering;
+    let link = r#"{"success":true,"code":0,"result":{"url":"https://jlcpcb.com/quote/eda?uuid=f0f0","id":"f0f0"}}"#;
+    let text_variable = "(version 1)\n(rule \"var\"\n  (constraint clearance (min ${GAP})))\n";
+    for (rules, skip_drc, uploads, drc_runs) in [
+        (Some(DROPPED_RULES), false, false, 2),
+        (Some(DROPPED_RULES), true, true, 0),
+        (Some(text_variable), false, true, 2),
+        (None, false, true, 1),
+    ] {
+        let case = format!("{rules:?}, skip_drc: {skip_drc}");
+        let dir = tempfile::tempdir().unwrap();
+        let seen = tempfile::tempdir().unwrap();
+        let board = dir.path().join("order.kicad_pcb");
+        std::fs::write(&board, ORDER_BOARD).unwrap();
+        let rules_path = board.with_extension("kicad_dru");
+        if let Some(rules) = rules {
+            std::fs::write(&rules_path, rules).unwrap();
+        }
+        let cli = cli::test_support::write_script(
+            seen.path(),
+            "order-cli",
+            &format!(
+                "#!/bin/sh\ncase \"$3\" in gerbers|drill) exec '{}' \"$@\";; esac\nexec '{}' \"$@\"\n",
+                board_files_cli(seen.path(), true).display(),
+                rules_cli(seen.path()).display()
+            ),
+            "",
+        );
+        let (base, requests, _) = endpoint_responding(Some(format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{link}",
+            link.len()
+        )))
+        .await;
+        let extra = json!({"include_assembly": false, "skip_drc": skip_drc});
+        let body = ORDER_ENDPOINT
+            .scope(
+                base,
+                call("generate_jlcpcb_order_link", &board, "", &cli, extra),
+            )
+            .await;
+        assert_eq!(body["uploaded"], uploads, "{case}: {body}");
+        assert_eq!(body["isError"], !uploads, "{case}: {body}");
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            usize::from(uploads),
+            "{case}"
+        );
+        let runs = std::fs::read_to_string(seen.path().join("runs"))
+            .map_or(0, |runs| runs.lines().count());
+        assert_eq!(runs, drc_runs, "{case}");
+        if uploads {
+            assert!(body.get("custom_rules_diagnostic").is_none(), "{body}");
+            continue;
+        }
+        assert_eq!(body["error"]["kind"], "plan_blocked", "{body}");
+        assert_eq!(body["upload_outcome"], "not_sent", "{body}");
+        let said = body["custom_rules_diagnostic"].as_str().unwrap();
+        assert!(body["reason"].as_str().unwrap().contains(said), "{body}");
+        assert!(said.contains(&rules_path.display().to_string()), "{said}");
+        assert!(
+            said.contains("'clearanse' is not a constraint type"),
+            "{said}"
+        );
+    }
+}

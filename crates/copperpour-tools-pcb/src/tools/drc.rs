@@ -376,6 +376,8 @@ pub(crate) fn rules_at_kicad_limit(report: &cli::DrcReport) -> BTreeMap<&str, us
     counts
 }
 
+pub use super::custom_rules::rules_not_loaded;
+
 /// The `drc` summary of `validate_for_manufacturing` and `run_design_review`.
 /// `ignored_checks` reads as in `run_drc`: an ignored check is the board's
 /// configuration, so it does not change their verdicts.
@@ -732,8 +734,8 @@ pub(crate) async fn serve(
     };
     // Read before the run, so that an edit of the file during it cannot hide
     // what the run was given.
-    let rules =
-        (!live).then(|| std::fs::read(super::verification::sibling_custom_rules_path(&board)));
+    let rules_path = super::verification::sibling_custom_rules_path(&board);
+    let rules = (!live).then(|| std::fs::read(&rules_path));
     let checked = if live {
         let checked = drc_live::check(ctx, &board, args).await;
         checked.map(|checked| checked.map(|report| (report, LIVE_EVIDENCE, None)))
@@ -750,9 +752,10 @@ pub(crate) async fn serve(
     };
     let custom_rules_diagnostic = match rules {
         Some(rules) => {
-            super::custom_rules::rules_not_loaded(
+            rules_not_loaded(
                 &ctx.config.kicad_cli,
                 &board,
+                &rules_path,
                 rules,
                 report.creepage_skipped,
             )

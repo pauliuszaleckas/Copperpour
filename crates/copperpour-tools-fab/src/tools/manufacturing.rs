@@ -95,7 +95,8 @@ pub fn tools() -> Vec<ToolDef> {
              minimum track width set in the .kicad_pro beside the board is compared with the \
              fab's; a warning says when it could not be read. Returns \
              NOT READY — never READY — if \
-             DRC reports errors or could not be run, so a READY verdict always rests on \
+             DRC reports errors, could not be run, or ran without the project's custom rules \
+             because KiCad did not load them, so a READY verdict always rests on \
              evidence rather than on an absence of findings. The DRC summary names the \
              checks KiCad's report lists as ignored, as run_drc does. The response lists \
              the first `limit` issues, `issues_count` all of them; `output` writes the whole response \
@@ -157,8 +158,8 @@ pub fn tools() -> Vec<ToolDef> {
             "Upload the board's Gerbers and drill files, and for assembly its BOM and CPL, to \
              JLCPCB through EasyEDA's order endpoint, and return a JLCPCB quote link that opens \
              with them loaded. This sends the design files to JLCPCB; it places no order and pays \
-             nothing. DRC runs first on the exported board and any error refuses the upload \
-             (skip_drc bypasses it). The files are export_manufacturing_package's for JLCPCB: \
+             nothing. DRC runs first on the exported board; any error, or custom rules KiCad did \
+             not load, refuses the upload (skip_drc bypasses it). The files are export_manufacturing_package's for JLCPCB: \
              assembly needs the exact board open in KiCad with IPC enabled, and the saved schematic \
              for the BOM, whose LCSC, MPN and Manufacturer fields are sent; PCB-only orders read the \
              saved .kicad_pcb on disk (unsaved editor changes are excluded). Reports per-domain \
@@ -169,7 +170,7 @@ pub fn tools() -> Vec<ToolDef> {
                     "board": { "type": "string", "description": "Path to .kicad_pcb file" },
                     "schematic": { "type": "string", "description": "Path to the root .kicad_sch file, for the BOM. Required when include_assembly is true" },
                     "include_assembly": { "type": "boolean", "description": "Upload the BOM and CPL for JLCPCB SMT assembly with the Gerbers", "default": true },
-                    "skip_drc": { "type": "boolean", "description": "Upload without running DRC first. Only when DRC's errors were reviewed and waived", "default": false },
+                    "skip_drc": { "type": "boolean", "description": "Upload without running DRC first. Only when DRC's errors, or the custom rules it could not apply, were reviewed and waived", "default": false },
                     "quantity": { "type": "integer", "minimum": 1, "maximum": 100000, "description": "Number of boards", "default": 5 },
                     "thickness": { "type": "number", "enum": [0.4, 0.6, 0.8, 1.0, 1.2, 1.6, 2.0], "description": "Board thickness in mm", "default": 1.6 },
                     "color": { "type": "string", "enum": ["Green", "Red", "Yellow", "Blue", "White", "Black", "Purple"], "description": "Solder mask colour", "default": "Green" },
@@ -1074,6 +1075,7 @@ async fn upload_order_package(
     } else {
         let drc_staging = tempfile::tempdir()?;
         let drc_board = stage_board_for_drc(board, &board_source, drc_staging.path()).await?;
+        let rules = std::fs::read(drc_board.with_extension("kicad_dru"));
         let report = match cli::run_drc(&ctx.config.kicad_cli, &drc_board, false).await {
             Ok(report) => report,
             Err(error) => {
@@ -1085,7 +1087,15 @@ async fn upload_order_package(
                 ));
             }
         };
-        if let Some(refusal) = drc_refusal(&report) {
+        let rules_not_loaded = super::drc::rules_not_loaded(
+            &ctx.config.kicad_cli,
+            &drc_board,
+            &board.with_extension("kicad_dru"),
+            rules,
+            false,
+        )
+        .await;
+        if let Some(refusal) = drc_refusal(&report, rules_not_loaded.as_deref()) {
             return Ok(refusal);
         }
         json!({
@@ -1289,41 +1299,49 @@ async fn stage_board_for_drc(
     Ok(staged)
 }
 
-/// The refusal DRC's report gives an upload: any error, or a report that
-/// leaves out the unconnected items, which are what an unrouted board shows.
+/// The refusal DRC gives an upload: any error, a report that leaves out the
+/// unconnected items, which are what an unrouted board shows, or custom rules
+/// that were not applied (`rules_not_loaded` says why). The last is said beside
+/// the others: a caller who waives those skips DRC next, and would not hear
+/// of the rules.
 #[cfg(feature = "jlcpcb")]
-fn drc_refusal(report: &cli::DrcReport) -> Option<CallToolResult> {
-    if report.unconnected_items.is_none() {
-        return Some(order_not_uploaded(
-            "kicad-cli did not report DRC's unconnected items, so an unrouted board can't be told from a routed one; update kicad-cli, or pass skip_drc: true",
-            json!({}),
-        ));
-    }
+fn drc_refusal(report: &cli::DrcReport, rules_not_loaded: Option<&str>) -> Option<CallToolResult> {
+    let mut reasons = Vec::new();
+    let mut detail = json!({});
     let errors: Vec<_> = report
         .all()
         .filter(|violation| violation.severity == "error")
         .collect();
-    if errors.is_empty() {
-        return None;
-    }
-    let shown: Vec<_> = errors
-        .iter()
-        .take(25)
-        .map(|violation| {
-            json!({
-                "rule": violation.rule,
-                "description": violation.description,
-                "pos": violation.pos,
+    if report.unconnected_items.is_none() {
+        reasons.push(
+            "kicad-cli did not report DRC's unconnected items, so an unrouted board can't be told from a routed one; update kicad-cli, or pass skip_drc: true"
+                .to_owned(),
+        );
+    } else if !errors.is_empty() {
+        let shown: Vec<_> = errors
+            .iter()
+            .take(25)
+            .map(|violation| {
+                json!({
+                    "rule": violation.rule,
+                    "description": violation.description,
+                    "pos": violation.pos,
+                })
             })
-        })
-        .collect();
-    Some(order_not_uploaded(
-        format!(
+            .collect();
+        reasons.push(format!(
             "DRC reports {} error(s) on the exported board. Fix them, or pass skip_drc: true once they are reviewed and waived",
             errors.len()
-        ),
-        json!({ "drc_errors": shown, "drc_error_count": errors.len() }),
-    ))
+        ));
+        detail = json!({ "drc_errors": shown, "drc_error_count": errors.len() });
+    }
+    if let Some(diagnostic) = rules_not_loaded {
+        reasons.push(format!(
+            "DRC ran, but {diagnostic}. Fix the rules file, or pass skip_drc: true after checking the board against those rules yourself"
+        ));
+        detail["custom_rules_diagnostic"] = json!(diagnostic);
+    }
+    (!reasons.is_empty()).then(|| order_not_uploaded(reasons.join(". "), detail))
 }
 
 fn midpoint_binding_refusal(absence: super::BoardEditorAbsence, reason: &str) -> CallToolResult {
@@ -1488,6 +1506,8 @@ async fn handle_validate_for_manufacturing(
     // consulted DRC, which is the only thing that actually knows. This tool
     // returned READY on a board with 25 DRC errors and an unrouted item
     // (#247). A readiness verdict now requires the evidence.
+    let rules_path = board.with_extension("kicad_dru");
+    let rules = std::fs::read(&rules_path);
     let drc = cli::run_drc(&ctx.config.kicad_cli, &board, false).await;
     // One issue per DRC error, listed after every other issue: a long DRC
     // report must not push the board's own findings, or a check that did not
@@ -1523,6 +1543,22 @@ async fn handle_validate_for_manufacturing(
                     "severity": "error",
                     "issue": issue,
                     "fix": fix
+                }));
+            }
+            if let Some(diagnostic) = super::drc::rules_not_loaded(
+                &ctx.config.kicad_cli,
+                &board,
+                &rules_path,
+                rules,
+                false,
+            )
+            .await
+            {
+                issues.push(json!({
+                    "severity": "error",
+                    "issue": format!("DRC ran, but {diagnostic}"),
+                    "fix": "Readiness cannot be established without the custom rules; fix \
+                            the file, then re-run"
                 }));
             }
             super::drc::readiness_summary(report)
@@ -2673,24 +2709,70 @@ mod order_link_tests {
     /// Errors refuse the upload; warnings don't.
     #[test]
     fn drc_errors_refuse_the_upload() {
-        assert!(
-            drc_refusal(&report(
-                json!([violation("warning", "silk_overlap")]),
-                json!([])
-            ))
-            .is_none()
-        );
-        let refused = drc_refusal(&report(
+        let warned = report(json!([violation("warning", "silk_overlap")]), json!([]));
+        assert!(drc_refusal(&warned, None).is_none());
+        let failing = report(
             json!([
                 violation("error", "clearance"),
                 violation("warning", "silk_overlap")
             ]),
             json!([violation("error", "unconnected_items")]),
-        ))
-        .unwrap();
-        let refusal = assert_upload_blocked(&refused);
+        );
+        let refusal = assert_upload_blocked(&drc_refusal(&failing, None).unwrap());
         assert_eq!(refusal["drc_error_count"], 2, "{refusal}");
         assert_eq!(refusal["drc_errors"][0]["rule"], "clearance", "{refusal}");
+        assert!(refusal.get("custom_rules_diagnostic").is_none());
+
+        // Whoever waives these is told of the rules as well.
+        let unreported = report(json!([]), serde_json::Value::Null);
+        let refusal = assert_upload_blocked(&drc_refusal(&unreported, Some("dropped")).unwrap());
+        assert_eq!(refusal["custom_rules_diagnostic"], "dropped", "{refusal}");
+        let both = assert_upload_blocked(&drc_refusal(&failing, Some("dropped")).unwrap());
+        assert_eq!(both["drc_error_count"], 2, "{both}");
+        assert_eq!(both["custom_rules_diagnostic"], "dropped", "{both}");
+        let reason = both["reason"].as_str().unwrap();
+        assert!(
+            reason.contains("2 error(s)") && reason.contains("dropped"),
+            "{reason}"
+        );
+    }
+
+    /// KiCad's own answer: it drops the rules file with the misspelled
+    /// constraint and loads the sound one.
+    #[tokio::test]
+    #[ignore = "needs a real kicad-cli: KICAD_CLI=/path/to/kicad-cli"]
+    async fn kicad_dropping_the_custom_rules_refuses_the_upload() {
+        for (constraint, loads) in [("clearance", true), ("clearanse", false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let board = dir.path().join("order.kicad_pcb");
+            std::fs::write(&board, ORDER_BOARD).unwrap();
+            std::fs::write(
+                board.with_extension("kicad_dru"),
+                format!("(version 1)\n(rule \"r\" (constraint {constraint} (min 0.1mm)))\n"),
+            )
+            .unwrap();
+            let (base, count, _) = endpoint().await;
+            let result = upload_order_package(
+                &json!({ "_order_base_url": base }),
+                &ctx(),
+                &board,
+                false,
+                false,
+                prepared_package(),
+            )
+            .await
+            .unwrap();
+            let answer = body(&result);
+            assert_eq!(
+                answer.get("custom_rules_diagnostic").is_none(),
+                loads,
+                "{answer}"
+            );
+            if !loads {
+                assert_upload_blocked(&result);
+                assert_eq!(count.load(Ordering::SeqCst), 0);
+            }
+        }
     }
 
     /// DRC checks the board that was exported, the live snapshot with its
