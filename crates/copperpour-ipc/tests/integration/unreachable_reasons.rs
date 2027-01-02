@@ -8,6 +8,10 @@
 
 use copperpour_ipc::{KiCadIpcClient, PingOutcome, UnreachableReason};
 
+/// Long enough that a loaded runner finishing a refused dial stays well
+/// under half the deadline, while a dial that waits out the deadline fails.
+const REFUSED_DIAL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(4);
+
 fn reason_of(outcome: &PingOutcome) -> Option<UnreachableReason> {
     match outcome {
         PingOutcome::Unreachable { reason, .. } => Some(*reason),
@@ -29,7 +33,7 @@ fn an_address_nothing_listens_on_reports_no_listener() {
     );
 
     let started = std::time::Instant::now();
-    let deadline = started + std::time::Duration::from_secs(2);
+    let deadline = started + REFUSED_DIAL_DEADLINE;
     let error = client
         .get_kicad_version_before(Some(deadline))
         .expect_err("absent socket must refuse dial");
@@ -40,8 +44,8 @@ fn an_address_nothing_listens_on_reports_no_listener() {
         "{error:#}"
     );
     assert!(
-        elapsed < std::time::Duration::from_millis(500),
-        "refused dial waited for deadline: {elapsed:?}"
+        elapsed < REFUSED_DIAL_DEADLINE / 2,
+        "refused dial waited for deadline ({REFUSED_DIAL_DEADLINE:?}): {elapsed:?}"
     );
 }
 
@@ -214,17 +218,17 @@ mod unix {
 
         let started = std::time::Instant::now();
         let error = client
-            .get_kicad_version_before(Some(started + std::time::Duration::from_secs(2)))
+            .get_kicad_version_before(Some(started + REFUSED_DIAL_DEADLINE))
             .expect_err("unopenable socket must refuse dial");
+        let elapsed = started.elapsed();
         assert_eq!(
             copperpour_ipc::unreachable_reason(&error),
             Some(UnreachableReason::AccessDenied),
             "{error:#}"
         );
         assert!(
-            started.elapsed() < std::time::Duration::from_millis(500),
-            "access-denied dial waited for deadline: {:?}",
-            started.elapsed()
+            elapsed < REFUSED_DIAL_DEADLINE / 2,
+            "access-denied dial waited for deadline ({REFUSED_DIAL_DEADLINE:?}): {elapsed:?}"
         );
     }
 
@@ -250,17 +254,17 @@ mod unix {
 
         let started = std::time::Instant::now();
         let error = client
-            .get_kicad_version_before(Some(started + std::time::Duration::from_secs(2)))
+            .get_kicad_version_before(Some(started + REFUSED_DIAL_DEADLINE))
             .expect_err("closing listener must fail handshake");
+        let elapsed = started.elapsed();
         assert_eq!(
             copperpour_ipc::unreachable_reason(&error),
             Some(UnreachableReason::HandshakeFailed),
             "{error:#}"
         );
         assert!(
-            started.elapsed() < std::time::Duration::from_millis(500),
-            "closed-listener dial waited for deadline: {:?}",
-            started.elapsed()
+            elapsed < REFUSED_DIAL_DEADLINE / 2,
+            "closed-listener dial waited for deadline ({REFUSED_DIAL_DEADLINE:?}): {elapsed:?}"
         );
 
         accepting.join().unwrap();

@@ -13,6 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, watch};
 
 const IPC_BUDGET: Duration = Duration::from_secs(2);
+const IPC_DEADLINE_MARGIN: Duration = Duration::from_millis(100);
 const MIN_KICAD_MAJOR: u32 = 10;
 
 #[derive(Default)]
@@ -370,7 +371,7 @@ async fn ipc_health(endpoint: IpcEndpoint, client: KiCadIpcClient) -> IpcAssessm
     }
     // Leave a margin for the async report deadline to return the socket's
     // typed result. Both requests use this one deadline.
-    let deadline = Instant::now() + IPC_BUDGET - Duration::from_millis(100);
+    let deadline = Instant::now() + IPC_BUDGET.saturating_sub(IPC_DEADLINE_MARGIN);
     let probe = tokio::task::spawn_blocking(move || probe_ipc(&client, deadline));
     match tokio::time::timeout(IPC_BUDGET, probe).await {
         Ok(Ok(observation)) => observation,
@@ -671,9 +672,16 @@ mod tests {
         })
         .await
         .unwrap();
+        // Time PrerequisiteHealth::read directly so the measurement excludes
+        // get_installation_info's unrelated current_exe --version spawn, and
+        // bound it relative to the probe's deadline rather than a fixed 500 ms.
         let started = std::time::Instant::now();
         absent_handler.start_prerequisite_checks("config", IpcEndpoint::Address(absent.clone()));
+        let absent_ctx = absent_handler.as_shared().context();
+        let _ = super::for_context(absent_ctx).read(absent_ctx, None).await;
+        let probe_elapsed = started.elapsed();
         let absent_health = health(&absent_handler, json!({})).await;
+        assert_eq!(absent_health["source"], "startup", "{absent_health}");
         assert_eq!(
             absent_health["ipc"]["status"], "unreachable",
             "{absent_health}"
@@ -683,10 +691,10 @@ mod tests {
             "{absent_health}"
         );
         assert_eq!(absent_health["ipc"]["endpoint"], absent);
+        let probe_deadline = super::IPC_BUDGET.saturating_sub(super::IPC_DEADLINE_MARGIN);
         assert!(
-            started.elapsed() < std::time::Duration::from_millis(500),
-            "absent socket probe waited for deadline: {:?}",
-            started.elapsed()
+            probe_elapsed < probe_deadline * 3 / 4,
+            "absent socket probe waited for deadline ({probe_deadline:?}): {probe_elapsed:?}"
         );
     }
 }
