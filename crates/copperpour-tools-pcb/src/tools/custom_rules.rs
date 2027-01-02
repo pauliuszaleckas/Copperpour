@@ -1296,8 +1296,14 @@ async fn refusal_to_write(
     // With no item on the board the probe could not tell a loaded file from a
     // dropped one, and no rule acts on anything yet.
     if has_items {
-        let verdict =
-            kicad_verdict(&ctx.config.kicad_cli, board, next, &checked.properties).await?;
+        let verdict = kicad_verdict(
+            &ctx.config.kicad_cli,
+            board,
+            board,
+            next,
+            &checked.properties,
+        )
+        .await?;
         if let Some(reason) = verdict {
             return Ok(Some(CallToolResult::error_kind(
                 ToolErrorKind::PlanBlocked {
@@ -1329,6 +1335,31 @@ pub async fn rules_not_loaded(
     rules: std::io::Result<Vec<u8>>,
     skip_creepage: bool,
 ) -> Option<String> {
+    not_loaded(cli, board, board, path, rules, skip_creepage).await
+}
+
+/// [`rules_not_loaded`] for a DRC of `candidate` under `project_board`'s
+/// project, as `run_drc_as_project` runs it: the rules, the file to name and
+/// the text variables are that project's.
+pub async fn rules_not_loaded_as_project(
+    cli: &str,
+    candidate: &Path,
+    project_board: &Path,
+    rules: std::io::Result<Vec<u8>>,
+    skip_creepage: bool,
+) -> Option<String> {
+    let path = sibling_custom_rules_path(project_board);
+    not_loaded(cli, candidate, project_board, &path, rules, skip_creepage).await
+}
+
+async fn not_loaded(
+    cli: &str,
+    board: &Path,
+    project_board: &Path,
+    path: &Path,
+    rules: std::io::Result<Vec<u8>>,
+    skip_creepage: bool,
+) -> Option<String> {
     let unknown = |reason: String| {
         Some(format!(
             "this result cannot be read as checked by the custom rules in '{}': {reason}",
@@ -1352,7 +1383,7 @@ pub async fn rules_not_loaded(
     if skip_creepage && let Some(stripped) = crate::tools::cli::strip_creepage_constraints(&text) {
         text = stripped;
     }
-    let verdict = match kicad_verdict(cli, board, &text, &checked.properties).await {
+    let verdict = match kicad_verdict(cli, board, project_board, &text, &checked.properties).await {
         Ok(verdict) => verdict?,
         Err(error) => format!("KiCad could not be asked whether it loads the file: {error:#}"),
     };
@@ -1389,12 +1420,13 @@ fn read_board(board: &Path) -> anyhow::Result<BoardFacts> {
 /// the write is refused. KiCad 10 drops a rules file it cannot parse without a
 /// word, so the probe runs kicad-cli's DRC on a copy of the board with the
 /// file and [`PROBE_RULE`] beside it, and looks for that rule in the report.
-/// Of the `.kicad_pro` only the text variables go along, which the rules may
-/// use: it also holds the DRC severities, and one that ignores assertion
-/// failures would hide the probe.
+/// Of `project_board`'s `.kicad_pro` only the text variables go along, which
+/// the rules may use: it also holds the DRC severities, and one that ignores
+/// assertion failures would hide the probe.
 async fn kicad_verdict(
     cli: &str,
     board: &Path,
+    project_board: &Path,
     rules: &str,
     properties: &BTreeSet<String>,
 ) -> anyhow::Result<Option<String>> {
@@ -1403,7 +1435,7 @@ async fn kicad_verdict(
         .path()
         .join(board.file_name().context("the board path names no file")?);
     tokio::fs::copy(board, &copy).await?;
-    if let Ok(project) = tokio::fs::read(board.with_extension("kicad_pro")).await
+    if let Ok(project) = tokio::fs::read(project_board.with_extension("kicad_pro")).await
         && let Ok(project) = serde_json::from_slice::<serde_json::Value>(&project)
         && let Some(variables) = project.get("text_variables")
     {
@@ -2926,6 +2958,49 @@ mod tests {
         assert!(reasons.contains("did not load the file"), "{body}");
         assert!(reasons.contains("'Width'"), "{body}");
         assert_eq!(rules_of(&board).unwrap(), RULES);
+    }
+
+    /// The probe of a candidate runs on the candidate with the text variables
+    /// of the project it was checked under, not of one beside it, and names
+    /// that project's file.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_candidate_is_probed_under_the_project_it_was_checked_under() {
+        let rules = "(version 1)\n(rule \"var\"\n  (constraint clearance (min ${GAP})))\n";
+        let (dir, board) = board_with(Some(rules));
+        let gap = |value: &str| json!({ "text_variables": { "GAP": value } }).to_string();
+        std::fs::write(board.with_extension("kicad_pro"), gap("1mm")).unwrap();
+        let candidate = dir.path().join("routed.kicad_pcb");
+        let text = std::fs::read_to_string(&board).unwrap() + "\n";
+        std::fs::write(&candidate, &text).unwrap();
+        std::fs::write(candidate.with_extension("kicad_pro"), gap("9mm")).unwrap();
+
+        for (report, loaded) in [(PROBE_HIT, true), (PROBE_MISS, false)] {
+            let seen = tempfile::tempdir().unwrap();
+            let cli = crate::tools::cli::test_support::write_script(
+                seen.path(),
+                "kicad-cli",
+                &format!(
+                    "#!/bin/sh\nfor a; do last=\"$a\"; done\n\
+                     cp \"$last\" '{seen}/board'\n\
+                     cp \"${{last%.kicad_pcb}}.kicad_pro\" '{seen}/project'\n\
+                     printf '%s' '{report}' > \"$4\"\n",
+                    seen = seen.path().display()
+                ),
+                "",
+            );
+            let read = std::fs::read(board.with_extension("kicad_dru"));
+            let cli = cli.display().to_string();
+            let said = rules_not_loaded_as_project(&cli, &candidate, &board, read, false).await;
+            assert_eq!(said.is_none(), loaded, "{said:?}");
+            if let Some(said) = said {
+                let path = board.with_extension("kicad_dru").display().to_string();
+                assert!(said.contains(&path), "{said}");
+            }
+            let given = |name: &str| std::fs::read_to_string(seen.path().join(name)).unwrap();
+            assert_eq!(given("board"), text);
+            assert_eq!(given("project"), gap("1mm"));
+        }
     }
 
     #[tokio::test]

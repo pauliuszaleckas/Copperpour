@@ -154,8 +154,9 @@ pub fn tools() -> Vec<ToolDef> {
              into the verdict. Reads saved schematic and board files on disk and runs kicad-cli \
              DRC on the saved board (unsaved editor changes are excluded) and reports provenance. \
              Reports status, coverage, and diagnostics. Returns an INCOMPLETE \
-             verdict instead of approval when coverage is partial, when an audit failed, or \
-             when DRC could not run. The DRC summary names the checks KiCad's report \
+             verdict instead of approval when coverage is partial, when an audit failed, \
+             when DRC could not run, or when the project's custom rules cannot be taken as \
+             checked. The DRC summary names the checks KiCad's report \
              lists as ignored, as run_drc does. This is the tool to call when the user \
              asks 'is my board ready?' or 'review my design'.",
             json!({
@@ -1535,6 +1536,8 @@ async fn handle_run_design_review(
         // check, found nothing, and said LOOKS GOOD about a board carrying 25
         // DRC errors and an unrouted net (#247). A review that has not
         // consulted DRC has not reviewed the board.
+        let rules_path = board_path.with_extension("kicad_dru");
+        let rules = std::fs::read(&rules_path);
         match cli::run_drc(&ctx.config.kicad_cli, &board_path, false).await {
             Ok(report) => {
                 for missing in report.missing_categories() {
@@ -1555,6 +1558,21 @@ async fn handle_run_design_review(
                         "code": "drc_category_not_reported",
                         "source": board_path.display().to_string(),
                         "message": message
+                    }));
+                }
+                if let Some(diagnostic) = super::drc::rules_not_loaded(
+                    &ctx.config.kicad_cli,
+                    &board_path,
+                    &rules_path,
+                    rules,
+                    false,
+                )
+                .await
+                {
+                    diagnostics.push(json!({
+                        "code": "custom_rules_not_loaded",
+                        "source": rules_path.display().to_string(),
+                        "message": format!("DRC ran, but {diagnostic}")
                     }));
                 }
                 drc_summary = Some(super::drc::readiness_summary(&report));

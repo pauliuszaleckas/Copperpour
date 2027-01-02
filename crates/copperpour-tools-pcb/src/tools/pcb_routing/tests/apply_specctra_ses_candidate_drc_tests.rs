@@ -1041,6 +1041,37 @@ async fn warning_only_drc_is_clean_and_lists_the_warning() {
     );
 }
 
+/// Without the project's custom rules a report of nothing is not clean. The
+/// import still succeeds; the probe is of the candidate, without the creepage
+/// its DRC left out.
+#[tokio::test]
+async fn custom_rules_kicad_did_not_load_are_said_and_not_clean() {
+    const DROPPED: &str = "(version 1)\n(rule \"typo\"\n\t(constraint clearanse (min 1mm)))\n(rule \"hv\"\n\t(constraint creepage (min 8mm)))\n";
+    let applied = apply_in_project(DROPPED, json!({"skip_creepage": true})).await;
+    let body = &applied.body;
+    assert!(!applied.result.is_error, "{body}");
+    assert_eq!(body["success"], true, "{body}");
+    assert_eq!(body["drc"]["violations"], 0, "{body}");
+    assert_eq!(body["drc"]["clean"], false, "{body}");
+    assert_eq!(body["drc"]["project_rules_applied"], false, "{body}");
+    let said = body["drc"]["custom_rules_diagnostic"].as_str().unwrap();
+    assert!(said.contains("/board.kicad_dru'"), "{said}");
+    assert!(
+        said.contains("'clearanse' is not a constraint type"),
+        "{said}"
+    );
+    let probed = applied.checked.unwrap();
+    assert_eq!(probed.file_name().unwrap(), "board.freerouted.kicad_pcb");
+    let rules = applied.rules.unwrap();
+    assert!(rules.contains("copperpour_probe"), "{rules}");
+    assert!(!rules.contains("creepage"), "{rules}");
+
+    let applied = apply_in_project(RULES, json!({})).await;
+    let drc = &applied.body["drc"];
+    assert_eq!(drc["clean"], true, "{drc}");
+    assert_eq!(drc["custom_rules_diagnostic"], json!(null), "{drc}");
+}
+
 /// #1373: without a schematic beside the board, kicad-cli writes an empty
 /// parity array without comparing anything. The import still succeeds;
 /// its DRC is not clean and says that parity did not run.

@@ -181,6 +181,8 @@ struct ApplyEvidence {
     schematic_parity_violations: Option<usize>,
     schematic_parity_diagnostic: Option<String>,
     creepage_skipped: bool,
+    /// Why the custom rules cannot be taken as checked; `None` when they can.
+    custom_rules_diagnostic: Option<String>,
     zones: Vec<crate::specctra::ManifestZoneCount>,
 }
 
@@ -450,12 +452,21 @@ pub(super) async fn handle_apply_specctra_ses(
                 .with_context(|| format!("create candidate {}", candidate_for_ipc.display()))?;
             // Under the source project's netclasses and custom rules: on its
             // own, the candidate would be checked against KiCad's defaults (#312).
+            let rules = std::fs::read(board_for_ipc.with_extension("kicad_dru"));
             let drc = runtime.block_on(cli::run_drc_as_project(
                 &cli_path,
                 &candidate_for_ipc,
                 &board_for_ipc,
                 skip_creepage,
             ))?;
+            let custom_rules_diagnostic =
+                runtime.block_on(crate::tools::drc::rules_not_loaded_as_project(
+                    &cli_path,
+                    &candidate_for_ipc,
+                    &board_for_ipc,
+                    rules,
+                    skip_creepage,
+                ));
             let drc_errors = drc.all().filter(|v| v.severity == "error").count();
             let drc_warnings = drc.all().filter(|v| v.severity == "warning").count();
             let mut drc_findings: Vec<cli::DrcViolation> = drc.all().cloned().collect();
@@ -481,6 +492,7 @@ pub(super) async fn handle_apply_specctra_ses(
                 schematic_parity_violations: drc.schematic_parity.as_ref().map(Vec::len),
                 schematic_parity_diagnostic: drc.schematic_parity_diagnostic,
                 creepage_skipped: drc.creepage_skipped,
+                custom_rules_diagnostic,
                 zones: plan.zones.clone(),
             })
         })();
@@ -557,7 +569,8 @@ pub(super) async fn handle_apply_specctra_ses(
                 "drc": {
                     "clean": evidence.drc_errors == 0
                         && evidence.unconnected_items == 0
-                        && evidence.schematic_parity_violations == Some(0),
+                        && evidence.schematic_parity_violations == Some(0)
+                        && evidence.custom_rules_diagnostic.is_none(),
                     "errors": evidence.drc_errors,
                     "warnings": evidence.drc_warnings,
                     "violations": evidence.drc_violations,
@@ -571,7 +584,8 @@ pub(super) async fn handle_apply_specctra_ses(
                         .iter()
                         .map(crate::tools::drc::drc_finding_json)
                         .collect::<Vec<_>>(),
-                    "project_rules_applied": true,
+                    "project_rules_applied": evidence.custom_rules_diagnostic.is_none(),
+                    "custom_rules_diagnostic": evidence.custom_rules_diagnostic,
                     "creepage_skipped": evidence.creepage_skipped
                 },
                 "zone_refill": zone_refill(&evidence.zones)

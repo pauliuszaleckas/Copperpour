@@ -3055,6 +3055,44 @@ async fn served_validation_is_not_ready_when_kicad_did_not_load_the_custom_rules
     assert!(said.contains("the file could not be read"), "{said}");
 }
 
+/// A design review that is complete with [`rules_cli`] is not when KiCad did
+/// not load the board's rules file.
+#[cfg(unix)]
+#[tokio::test]
+async fn served_design_review_is_incomplete_when_kicad_did_not_load_the_custom_rules() {
+    const BOARD: &str = include_str!("../../tests/fixtures/specctra_two_resistors.kicad_pcb");
+    const PROJECT: &str = r#"{"board":{"design_settings":{"rules":{"min_track_width":0.2}}},"text_variables":{"GAP":"1mm"}}"#;
+    let loaded = "(version 1)\n(rule \"var\"\n  (constraint clearance (min ${GAP})))\n";
+    let schematic =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/power_rows_kicad10.kicad_sch");
+    let extra = json!({"schematic": schematic});
+    let review = "run_design_review";
+    let (body, runs, _dir, _seen) =
+        checked_beside(review, BOARD, loaded, Some(PROJECT), extra.clone()).await;
+    assert_eq!(body["design_review"]["status"], "complete", "{body}");
+    assert_eq!(runs, 2, "the check and one probe");
+
+    let (body, _runs, dir, _seen) =
+        checked_beside(review, BOARD, DROPPED_RULES, Some(PROJECT), extra).await;
+    assert_eq!(body["isError"], false, "{body}");
+    let report = &body["design_review"];
+    assert_eq!(report["status"], "partial", "{body}");
+    assert_eq!(
+        report["verdict"], "INCOMPLETE — review could not evaluate the full design",
+        "{body}"
+    );
+    let rules = dir.path().join("clock.kicad_dru").display().to_string();
+    assert_eq!(report["diagnostics"].as_array().unwrap().len(), 1, "{body}");
+    let diagnostic = &report["diagnostics"][0];
+    assert_eq!(diagnostic["code"], "custom_rules_not_loaded", "{body}");
+    assert_eq!(diagnostic["source"], rules, "{body}");
+    let said = diagnostic["message"].as_str().unwrap();
+    assert!(
+        said.contains("rule 'typo', line 2: 'clearanse' is not a constraint type"),
+        "{said}"
+    );
+}
+
 /// The order gate refuses rules KiCad dropped before any request, naming the
 /// project's file and not the staged copy DRC ran on; `skip_drc`, rules KiCad
 /// loads and no rules at all upload as before.

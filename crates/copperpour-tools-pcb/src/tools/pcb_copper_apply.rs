@@ -326,7 +326,7 @@ pub(crate) fn tool() -> ToolDef {
                 "drc": {
                     "type": "boolean",
                     "default": false,
-                    "description": "Dry run only: also check the plan with kicad-cli's DRC on a copy of the board KiCad holds, as run_drc checks a saved board, and list each finding that names a planned item and each net of the plan, those of the items it removes included, that would still be missing connections. Findings are reported, not refused"
+                    "description": "Dry run only: also check the plan with kicad-cli's DRC on a copy of the board KiCad holds, as run_drc checks a saved board, and list each finding that names a planned item and each net of the plan, those of the items it removes included, that would still be missing connections. drc.custom_rules_diagnostic is set when the project's custom rules cannot be taken as checked. Findings are reported, not refused"
                 },
                 "skip_creepage": {
                     "type": "boolean",
@@ -2371,6 +2371,18 @@ fn item_blocks(board: &str, kiids: &[String]) -> Vec<(String, usize, usize)> {
     blocks
 }
 
+/// `text` in a file of `board_path`'s name, removed when the directory is
+/// dropped.
+fn temporary_copy(board_path: &Path, text: &str) -> anyhow::Result<(tempfile::TempDir, PathBuf)> {
+    let dir = tempfile::tempdir().context("create a directory for the board's copy")?;
+    let copy = dir
+        .path()
+        .join(board_path.file_name().unwrap_or("board.kicad_pcb".as_ref()));
+    std::fs::write(&copy, text)
+        .with_context(|| format!("write the board's copy {}", copy.display()))?;
+    Ok((dir, copy))
+}
+
 /// kicad-cli's DRC of `text`, written to a temporary file removed when the
 /// check ends, under the rules of `board_path`'s project, with the zones
 /// refilled and no schematic parity test. `findings` is
@@ -2384,12 +2396,7 @@ async fn check_copy(
     skip_creepage: bool,
     findings: cli::ExcludedFindings,
 ) -> anyhow::Result<cli::DrcReport> {
-    let dir = tempfile::tempdir().context("create a directory for the board's copy")?;
-    let copy = dir
-        .path()
-        .join(board_path.file_name().unwrap_or("board.kicad_pcb".as_ref()));
-    std::fs::write(&copy, text)
-        .with_context(|| format!("write the board's copy {}", copy.display()))?;
+    let (_dir, copy) = temporary_copy(board_path, text)?;
     cli::run_drc_as_project_with(
         cli_path,
         &copy,
@@ -2426,12 +2433,24 @@ async fn checked_on_copy(
         )
     })?;
     let findings = cli::ExcludedFindings::Include;
+    let rules = std::fs::read(board_path.with_extension("kicad_dru"));
     let (unchanged, report) = tokio::try_join!(
         check_copy(cli_path, board_path, &board_text, skip_creepage, findings),
         check_copy(cli_path, board_path, &text, skip_creepage, findings),
     )
     .context(NOT_RUN)?;
+    let (_dir, candidate) = temporary_copy(board_path, &text).context(NOT_RUN)?;
+    let custom_rules_diagnostic = crate::tools::drc::rules_not_loaded_as_project(
+        cli_path,
+        &candidate,
+        board_path,
+        rules,
+        skip_creepage,
+    )
+    .await;
     let mut drc = drc_json(&report, &planned);
+    drc["project_rules_applied"] = json!(custom_rules_diagnostic.is_none());
+    drc["custom_rules_diagnostic"] = json!(custom_rules_diagnostic);
     let before = missing_connections(&unchanged, &board_text);
     let after = missing_connections(&report, &text);
     let (opened, unknown) = nets_opened(&before, &after, &plan, &nets);
@@ -2479,7 +2498,6 @@ fn drc_json(report: &cli::DrcReport, planned: &HashMap<String, String>) -> Value
             .collect::<Vec<_>>(),
         "rules_at_kicad_limit": crate::tools::drc::rules_at_kicad_limit(report),
         "zones_refilled": true,
-        "project_rules_applied": true,
         "creepage_skipped": report.creepage_skipped,
     })
 }
@@ -7901,6 +7919,7 @@ mod served_tests {
             ("rules_at_kicad_limit", json!({})),
             ("zones_refilled", json!(true)),
             ("project_rules_applied", json!(true)),
+            ("custom_rules_diagnostic", Value::Null),
             ("creepage_skipped", json!(false)),
             (
                 "open_nets",
@@ -8175,6 +8194,41 @@ mod served_tests {
         let rules = std::fs::read_to_string(seen.path().join("rules")).unwrap();
         assert!(rules.contains("mains"), "{rules}");
         assert!(!rules.contains("creepage"), "{rules}");
+    }
+
+    /// Custom rules KiCad did not load are said beside the findings, by a
+    /// probe of the copy with the plan, without the creepage its DRC left out.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dry_run_with_drc_says_when_kicad_did_not_load_the_custom_rules() {
+        let seen = tempfile::tempdir().unwrap();
+        let kicad = kicad_checking_with(&recording_kicad_cli(seen.path())).await;
+        let rules = kicad.board_path.with_extension("kicad_dru");
+        std::fs::write(
+            &rules,
+            "(version 1)\n(rule \"typo\"\n\t(constraint clearanse (min 1mm)))\n\
+             (rule \"hv\"\n\t(constraint creepage (min 8mm)))\n",
+        )
+        .unwrap();
+        let mut batch = checked_batch();
+        batch["skip_creepage"] = json!(true);
+        let (is_error, answer) = kicad.call(batch).await;
+        assert!(!is_error, "{answer}");
+        let drc = &answer["drc"];
+        let said = drc["custom_rules_diagnostic"].as_str().unwrap();
+        let rules = rules.canonicalize().unwrap().display().to_string();
+        assert!(said.contains(&rules), "{said}");
+        assert!(
+            said.contains("'clearanse' is not a constraint type"),
+            "{said}"
+        );
+        assert_eq!(drc["project_rules_applied"], false, "{drc:#}");
+        assert_eq!(listed(drc), checked_batch_findings(), "{drc:#}");
+        // The last run is the probe's.
+        let read = |name: &str| std::fs::read_to_string(seen.path().join(name)).unwrap();
+        assert!(read("rules").contains("copperpour_probe"));
+        assert!(!read("rules").contains("creepage"), "{}", read("rules"));
+        assert!(read("board").contains(PLANNED_LINES));
     }
 
     /// A DRC that cannot run fails the dry run as an error, reported as one;

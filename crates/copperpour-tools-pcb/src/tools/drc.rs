@@ -376,7 +376,7 @@ pub(crate) fn rules_at_kicad_limit(report: &cli::DrcReport) -> BTreeMap<&str, us
     counts
 }
 
-pub use super::custom_rules::rules_not_loaded;
+pub use super::custom_rules::{rules_not_loaded, rules_not_loaded_as_project};
 
 /// The `drc` summary of `validate_for_manufacturing` and `run_design_review`.
 /// `ignored_checks` reads as in `run_drc`: an ignored check is the board's

@@ -983,9 +983,13 @@ pub(super) fn acknowledged_apply_drc(
     let dir = tempfile::tempdir()?;
     let candidate = dir.path().join("synced.kicad_pcb");
     std::fs::write(&candidate, text).with_context(|| format!("write {}", candidate.display()))?;
+    let rules = std::fs::read(board.with_extension("kicad_dru"));
     let report = runtime.block_on(crate::tools::cli::run_drc_as_project(
         cli, &candidate, board, false,
     ))?;
+    let custom_rules_diagnostic = runtime.block_on(crate::tools::drc::rules_not_loaded_as_project(
+        cli, &candidate, board, rules, false,
+    ));
     let violations = report.violations.len();
     let unconnected_items = report.unconnected_items.as_ref().map(Vec::len);
     let schematic_parity_violations = report.schematic_parity.as_ref().map(Vec::len);
@@ -1001,14 +1005,17 @@ pub(super) fn acknowledged_apply_drc(
                 .unwrap_or("DRC report has no schematic parity result"),
         );
     }
+    missing.extend(custom_rules_diagnostic.as_deref());
     Ok((
         serde_json::json!({
             "clean": violations == 0
-                && unconnected_items == Some(0) && schematic_parity_violations == Some(0),
+                && unconnected_items == Some(0) && schematic_parity_violations == Some(0)
+                && custom_rules_diagnostic.is_none(),
             "violations": violations,
             "unconnected_items": unconnected_items,
             "schematic_parity_violations": schematic_parity_violations,
-            "project_rules_applied": true,
+            "project_rules_applied": custom_rules_diagnostic.is_none(),
+            "custom_rules_diagnostic": custom_rules_diagnostic,
             "creepage_skipped": report.creepage_skipped
         }),
         (!missing.is_empty()).then(|| missing.join("; ")),

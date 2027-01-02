@@ -577,6 +577,7 @@ async fn an_acknowledged_routed_pad_net_change_is_applied_and_checked() {
             "unconnected_items": 0,
             "schematic_parity_violations": 0,
             "project_rules_applied": true,
+            "custom_rules_diagnostic": null,
             "creepage_skipped": false,
         }),
         "{applied:#}"
@@ -1730,6 +1731,43 @@ async fn a_missing_post_apply_copper_or_drc_result_does_not_count_as_checked() {
         assert_eq!(held_r1_pad_2(&served).as_deref(), Some("NEW_NET"));
         assert_eq!(served.sent("EndCommit"), 1);
     }
+}
+
+/// Without the project's custom rules a report of nothing is neither clean
+/// nor a whole check. The apply stands.
+#[tokio::test]
+async fn custom_rules_kicad_did_not_load_leave_the_post_apply_drc_incomplete() {
+    let served = served_r1_under_the_gnd_pour().await;
+    served.hold_drc_report(r#"{"violations":[],"unconnected_items":[],"schematic_parity":[]}"#);
+    let rules = served.board.with_extension("kicad_dru");
+    std::fs::write(
+        &rules,
+        "(version 1)\n(rule \"typo\"\n  (constraint clearanse (min 1mm)))\n",
+    )
+    .unwrap();
+    let netlist = netlist_moving_off("GND");
+    let (plan, acknowledged) = acknowledged_dry_run(&served, &netlist).await;
+    let (is_error, applied) = apply_acknowledged(&served, &netlist, &plan, &acknowledged).await;
+
+    assert!(is_error, "{applied:#}");
+    assert_eq!(applied["status"], "applied", "{applied:#}");
+    assert_eq!(held_r1_pad_2(&served).as_deref(), Some("NEW_NET"));
+    let drc = &applied["drc"];
+    assert_eq!(drc["violations"], 0, "{applied:#}");
+    assert_eq!(drc["clean"], false, "{applied:#}");
+    assert_eq!(drc["project_rules_applied"], false, "{applied:#}");
+    let said = drc["custom_rules_diagnostic"].as_str().unwrap();
+    let name = rules.file_name().unwrap().to_str().unwrap();
+    assert!(said.contains(name), "{said}");
+    assert!(
+        said.contains("'clearanse' is not a constraint type"),
+        "{said}"
+    );
+    assert_eq!(applied["outcome"]["status"], "partial", "{applied:#}");
+    assert_eq!(applied["outcome"]["completed"], 2, "{applied:#}");
+    let note = applied["diagnostics"].as_array().unwrap().last().unwrap();
+    assert_eq!(note["code"], "acknowledged_apply_unchecked");
+    assert!(note["message"].as_str().unwrap().contains(said));
 }
 
 /// A zone with an unreadable net makes the routing tally unavailable on

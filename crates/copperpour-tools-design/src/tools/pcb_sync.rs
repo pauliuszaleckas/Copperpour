@@ -100,7 +100,9 @@ pub fn tool() -> crate::tools::ToolDef {
              the copper KiCad lists as connected to a reassigned pad, through a zone too, \
              unless it is routed only to pads that take two nets or none. \
              The apply of that dry run's plan then reports `routed_copper`, each named net's \
-             copper before and after as KiCad's commit left it, and `drc` of the result, and \
+             copper before and after as KiCad's commit left it, and `drc` of the result \
+             (`drc.custom_rules_diagnostic` is set, and the apply partial, when the project's \
+             custom rules cannot be taken as checked), and \
              names the copper still connected to a reassigned pad on its old net \
              (`connected_copper_on_old_net`; when KiCad's pre-commit list joins the pad to a \
              filled zone, only copper chained to the pad's centre by track and arc ends and \
