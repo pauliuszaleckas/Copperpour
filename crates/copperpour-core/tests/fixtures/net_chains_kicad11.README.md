@@ -76,3 +76,34 @@ every row but the refused one, so KiCad had loaded the file.
 KiCad 10.0.9 cannot open this board. Beside `specctra_two_resistors.kicad_pcb`, each of
 `net_chain_length (max 1mm)`, `stub_length (max 1mm)` and `return_path (layer "B.Cu")`
 silenced the probe: KiCad 10 dropped the file.
+
+## Net chain length oracle
+
+`net_chain_lengths_kicad11.kicad_dru` is the rules file `list_net_lengths` writes for
+`nets: ["Net-(R1-Pad1)"]` and `net_chains: ["CHAIN_1", "CHAIN_2"]`: one `length` rule and
+two `net_chain_length` rules using `A.inNetChain('<name>')`, each asking a 2000 mm minimum
+no chain reaches. `net_chain_lengths_kicad11.drc.json` is the report `kicad-cli` of
+`kicad/kicad:11.0.0-rc1` wrote for a copy of `net_chains_kicad11.kicad_pcb` beside that
+rules file and no project file, with the arguments `cli::run_drc` passes:
+
+```text
+kicad-cli pcb drc --output report.json --format json --schematic-parity board.kicad_pcb
+```
+
+The report is KiCad's, with its top-level `date` key removed. Its `length_out_of_range`
+violations give:
+
+| Rule | Target | Reported length |
+|---|---|---|
+| `copperpour_net_length_0` | `Net-(R1-Pad1)` | 5.3250 mm |
+| `copperpour_net_chain_length_0` | `CHAIN_1` | 15.5000 mm |
+| `copperpour_net_chain_length_1` | `CHAIN_2` | 15.5000 mm |
+
+The sum of `CHAIN_1`'s three individual nets is 12.2000 mm (5.3250 + 3.1000 + 3.7750 mm);
+the chain length adds the two series resistors' 1.6500 mm spans.
+
+`A.inNetChain('<name>')` behaves differently from `A.NetName == '...'` in KiCad
+`11.0.0-rc1`: matching is case-sensitive (`inNetChain('chain_1')` and
+`inNetChain('chain_*')` matched nothing against `CHAIN_1`/`CHAIN_2`), while `*` and `?`
+are still wildcards (`inNetChain('CHAIN_*')` and `inNetChain('CHAIN_?')` matched both
+chains).

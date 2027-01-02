@@ -2440,10 +2440,13 @@ Part of an antipad can be a finding around a custom or chamfered pad, and where 
 Unknown nets and classes are refused as `invalid_argument`, a missing kicad-cli as `plan_blocked`, and a board kicad-cli cannot load as `malformed_file`.
 
 #### `list_net_lengths`
-Report the routed length of named nets (`length_mm`) as KiCad's DRC measures it for a `length` rule, the skew of each differential pair among them (`skew_mm`, positive less negative) and the spread of named groups (`spread_mm`, longest less shortest).
-Runs kicad-cli's DRC on a copy of the saved board under one temporary rule per net, writing nothing to the project.
-Refuses a net a KiCad rule condition cannot name alone, and one KiCad gives no length.
-A missing kicad-cli is refused as `plan_blocked`, and a board kicad-cli cannot load as `malformed_file`.
+Report the routed length of named nets (`nets` -> `length_mm`) as KiCad's DRC measures it for a `length` rule and/or KiCad 11 net chains (`net_chains` -> `length_mm`, including spans through series parts) as KiCad's DRC measures them for a `net_chain_length` rule using `A.inNetChain('<name>')`.
+A chain's length counts its stubs, unless KiCad resolves both of the chain's terminal pads, when it measures only the path between them.
+Also reports the skew of each differential pair among them (`pairs` and `net_chain_pairs`, `skew_mm`, positive less negative) and the spread of named groups (`groups` and `net_chain_groups`, `spread_mm`, longest less shortest).
+Pass at least one of `nets` or `net_chains`, with at most 199 items combined (KiCad's per-rule-kind limit for `length_out_of_range`).
+Runs kicad-cli's DRC on a copy of the saved board under one temporary rule per net and chain, writing nothing to the project.
+Refuses a net or net chain a KiCad rule condition cannot name alone (`inNetChain` is case-sensitive while treating `*` and `?` as wildcards; both expand `${...}` and cannot quote a trailing `\`), and one KiCad gives no length.
+A missing kicad-cli is refused as `plan_blocked`, and a board kicad-cli cannot load (or whose `(net_chains ...)` section is malformed) as `malformed_file`.
 
 #### `check_clearance`
 Measure footprint spacing from the live KiCad board when open, otherwise the saved file.

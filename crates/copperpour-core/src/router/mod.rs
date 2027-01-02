@@ -260,7 +260,9 @@ mod tests {
                         // Caller-named groups of net patterns.
                         "get_placement_overview/properties/net_groups" |
                         // Caller-named groups of nets.
-                        "list_net_lengths/properties/net_groups"
+                        "list_net_lengths/properties/net_groups" |
+                        // Caller-named groups of net chains.
+                        "list_net_lengths/properties/net_chain_groups"
                         ),
                         "unreviewed open input record: {path}"
                     );

@@ -2534,6 +2534,134 @@ async fn net_lengths_types_a_missing_cli_and_an_unloadable_board_and_reports_the
     }
 }
 
+/// #1898: net chain refusals in `list_net_lengths` return typed errors without
+/// filing issue reports.
+#[tokio::test]
+async fn net_chain_lengths_refuses_without_filing_reports() {
+    let dir = tempfile::tempdir().unwrap();
+    let base_text = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/net_chains_kicad11.kicad_pcb"),
+    )
+    .unwrap();
+    let board = dir.path().join("board.kicad_pcb");
+    std::fs::write(&board, &base_text).unwrap();
+
+    let (handler, events) = make_handler(
+        IssueReportingConfig::default(),
+        dir.path().join("reports"),
+        None,
+        None,
+    )
+    .await;
+    let (is_error, body) =
+        call_tool(&handler, "load_toolset", json!({"name": "verification"})).await;
+    assert!(!is_error, "{body}");
+
+    let hundred_nets: Vec<String> = (0..100).map(|i| format!("N{i}")).collect();
+    let hundred_chains: Vec<String> = (0..100).map(|i| format!("C{i}")).collect();
+    for (arguments, field, reason_part) in [
+        (
+            json!({}),
+            "nets",
+            "provide at least one of `nets` or `net_chains`",
+        ),
+        (
+            json!({"nets": hundred_nets, "net_chains": hundred_chains}),
+            "net_chains",
+            "exceeding KiCad's 199-violation limit",
+        ),
+        (
+            json!({"net_chains": ["NOPE"]}),
+            "net_chains",
+            "the board has no net chain named 'NOPE'",
+        ),
+        (
+            json!({"net_chains": ["CHAIN_1"], "net_groups": {"lane": ["A", "B"]}}),
+            "net_groups",
+            "group 'lane' names nets not in `nets`: 'A', 'B'",
+        ),
+        (
+            json!({"net_chains": ["CHAIN_1"], "net_chain_groups": {"bus": ["CHAIN_1", "CHAIN_2"]}}),
+            "net_chain_groups",
+            "group 'bus' names net chains not in `net_chains`: 'CHAIN_2'",
+        ),
+        (
+            json!({"net_chains": ["CHAIN_1", "CHAIN_2"], "net_chain_groups": {"bus": ["CHAIN_1"]}}),
+            "net_chain_groups.bus",
+            "[\"CHAIN_1\"] has less than 2 items",
+        ),
+        (
+            json!({"net_chains": ["CHAIN_1", "CHAIN_2"], "net_chain_groups": {"bus": ["CHAIN_1", "CHAIN_1"]}}),
+            "net_chain_groups.bus",
+            "[\"CHAIN_1\",\"CHAIN_1\"] has non-unique elements",
+        ),
+    ] {
+        let mut arguments = arguments;
+        arguments["board"] = json!(board);
+        let (is_error, body) = call_tool(&handler, "list_net_lengths", arguments).await;
+        assert!(is_error, "{body}");
+        assert_eq!(body["error"]["kind"], "invalid_argument", "{body}");
+        assert_eq!(body["error"]["field"], field, "{body}");
+        let given = body["error"]["reason"].as_str().unwrap();
+        assert!(given.contains(reason_part), "{body}");
+        assert!(handler.issue_reporter().list_pending().is_empty());
+    }
+
+    for (label, renamed, queried, expected) in [
+        ("var", "C_${VAR}", "C_${VAR}", "text variable"),
+        ("bs", "CHAIN\\\\", "CHAIN\\", "backslash"),
+        ("star", "CHAIN_*", "CHAIN_*", "also covers 'CHAIN_2'"),
+        ("q", "CHAIN_?", "CHAIN_?", "also covers 'CHAIN_2'"),
+    ] {
+        let derived = dir.path().join(format!("{label}.kicad_pcb"));
+        std::fs::write(
+            &derived,
+            base_text.replacen("(name \"CHAIN_1\")", &format!("(name \"{renamed}\")"), 1),
+        )
+        .unwrap();
+        let (is_error, body) = call_tool(
+            &handler,
+            "list_net_lengths",
+            json!({"board": derived, "net_chains": [queried]}),
+        )
+        .await;
+        assert!(is_error, "{label}: {body}");
+        assert_eq!(body["error"]["kind"], "invalid_argument", "{label}: {body}");
+        assert_eq!(body["error"]["field"], "net_chains", "{label}: {body}");
+        assert!(
+            body["error"]["reason"].as_str().unwrap().contains(expected),
+            "{label}: {body}"
+        );
+        assert!(handler.issue_reporter().list_pending().is_empty());
+    }
+
+    let malformed = dir.path().join("malformed_chains.kicad_pcb");
+    std::fs::write(&malformed, base_text.replacen("(name \"CHAIN_1\")", "", 1)).unwrap();
+    let (is_error, body) = call_tool(
+        &handler,
+        "list_net_lengths",
+        json!({"board": malformed, "net_chains": ["CHAIN_1"]}),
+    )
+    .await;
+    assert!(is_error, "{body}");
+    assert_eq!(body["error"]["kind"], "malformed_file", "{body}");
+    assert_eq!(
+        body["error"]["path"],
+        copperpour_sexp::paths::display_path(&malformed),
+        "{body}"
+    );
+    assert!(
+        body["error"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("malformed_net_chains"),
+        "{body}"
+    );
+    assert!(handler.issue_reporter().list_pending().is_empty());
+    assert!(events.lock().unwrap().is_empty());
+}
+
 /// #1575: a saved board path `delete_graphics` cannot read as a board, and a
 /// live graphic it cannot name for deletion, are expected refusals made before
 /// anything is deleted, so with capture active they file no report.

@@ -1,0 +1,140 @@
+{
+    "$schema": "https://schemas.kicad.org/drc.v1.json",
+    "coordinate_units": "mm",
+    "ignored_checks": [
+        {
+            "description": "Footprint has no courtyard defined",
+            "key": "missing_courtyard"
+        },
+        {
+            "description": "Track endpoint not centered on via",
+            "key": "track_not_centered_on_via"
+        },
+        {
+            "description": "Tuning profile track geometries",
+            "key": "tuning_profile_track_geometries"
+        },
+        {
+            "description": "Footprint doesn't match symbol's footprint filters",
+            "key": "footprint_filters_mismatch"
+        },
+        {
+            "description": "Footprint component type doesn't match footprint pads",
+            "key": "footprint_type_mismatch"
+        }
+    ],
+    "included_severities": [
+        "error",
+        "warning"
+    ],
+    "kicad_version": "11.0.0",
+    "schematic_parity": [],
+    "source": "board.kicad_pcb",
+    "unconnected_items": [],
+    "violations": [
+        {
+            "description": "Board has malformed outline (no edges found on Edge.Cuts layer)",
+            "items": [
+                {
+                    "description": "PCB",
+                    "pos": {
+                        "x": 0.0,
+                        "y": 0.0
+                    },
+                    "uuid": "8d38ea7b-ceb4-447a-a67a-f8721ddbae8f"
+                }
+            ],
+            "layer": "Edge.Cuts",
+            "pos": {
+                "x": 122.396428,
+                "y": 104.2415
+            },
+            "severity": "error",
+            "type": "invalid_outline"
+        },
+        {
+            "description": "Track length out of range (rule 'copperpour_net_length_0' min length 2000.0000 mm; actual 5.3250 mm)",
+            "items": [
+                {
+                    "description": "Track [Net-(R1-Pad1)] on F.Cu, length 5.3250 mm",
+                    "pos": {
+                        "x": 112.6,
+                        "y": 99.75
+                    },
+                    "uuid": "531e101a-d9d2-4a65-92f3-36ea1157eb61"
+                },
+                {
+                    "description": "Pad 6 [Net-(R1-Pad1)] of U1 on F.Cu",
+                    "pos": {
+                        "x": 112.6,
+                        "y": 99.75
+                    },
+                    "uuid": "5c2795a5-0060-4bb1-98ff-3da6cb6a114a"
+                }
+            ],
+            "layer": "F.Cu",
+            "pos": {
+                "x": 112.6,
+                "y": 99.75
+            },
+            "severity": "error",
+            "type": "length_out_of_range"
+        },
+        {
+            "description": "Track length out of range (rule 'copperpour_net_chain_length_0' min length 2000.0000 mm; actual 15.5000 mm)",
+            "items": [
+                {
+                    "description": "Track [Net-(R1-Pad2)] on F.Cu, length 3.1000 mm",
+                    "pos": {
+                        "x": 119.575,
+                        "y": 99.75
+                    },
+                    "uuid": "10ce8b62-65e7-43dc-9f18-1045ebedc00a"
+                },
+                {
+                    "description": "Pad 2 [Net-(R2-Pad2)] of R2 on F.Cu",
+                    "pos": {
+                        "x": 124.325,
+                        "y": 99.75
+                    },
+                    "uuid": "3936f5bf-e2cf-460b-bbd3-c134ede0db12"
+                }
+            ],
+            "layer": "F.Cu",
+            "pos": {
+                "x": 119.575,
+                "y": 99.75
+            },
+            "severity": "error",
+            "type": "length_out_of_range"
+        },
+        {
+            "description": "Track length out of range (rule 'copperpour_net_chain_length_1' min length 2000.0000 mm; actual 15.5000 mm)",
+            "items": [
+                {
+                    "description": "Pad 2 [Net-(R3-Pad2)] of R3 on F.Cu",
+                    "pos": {
+                        "x": 119.575,
+                        "y": 109.175
+                    },
+                    "uuid": "0f8377a6-a1fe-44f1-a60e-6d7fd7163941"
+                },
+                {
+                    "description": "Pad 2 [Net-(R4-Pad2)] of R4 on F.Cu",
+                    "pos": {
+                        "x": 124.325,
+                        "y": 109.175
+                    },
+                    "uuid": "1170464d-77cb-4f08-9139-e875ff323e38"
+                }
+            ],
+            "layer": "F.Cu",
+            "pos": {
+                "x": 119.575,
+                "y": 109.175
+            },
+            "severity": "error",
+            "type": "length_out_of_range"
+        }
+    ]
+}
