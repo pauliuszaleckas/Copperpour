@@ -17,6 +17,7 @@ const STACKED_PINS: &str = "schematic_page_fit_stacked_pins_kicad10.kicad_sch";
 const DNP: &str = "schematic_page_fit_dnp_kicad10.kicad_sch";
 const SMALL_PINS: &str = "schematic_page_fit_small_pins_kicad10.kicad_sch";
 const LABELS: &str = "text_overlap_kicad10.kicad_sch";
+const NET_CHAINS: &str = "net_chains_kicad11.kicad_sch";
 const U1: &str = "f4efd464-4a35-4257-8991-7a46a28929dd";
 
 #[path = "../sch_overlap_ratio_tests.rs"]
@@ -304,6 +305,12 @@ async fn an_ordinary_symbol_label_and_no_connect_sheet_can_fit() {
     let body = Sheet::new(COVERAGE).await.report().await;
     assert_complete(&body, 4, true);
     assert_eq!(body["findings"], json!([]));
+}
+
+#[tokio::test]
+async fn a_kicad_11_sheet_with_net_chains_can_fit() {
+    let body = Sheet::new(NET_CHAINS).await.report().await;
+    assert_complete(&body, 17, true);
 }
 
 #[tokio::test]

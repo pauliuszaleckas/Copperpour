@@ -1552,6 +1552,7 @@ fn layout_item_kind(node: &SexpNode) -> Option<&str> {
             | "embedded_fonts"
             | "group"
             | "bus_alias"
+            | "net_chain"
     ))
     .then_some(kind)
 }

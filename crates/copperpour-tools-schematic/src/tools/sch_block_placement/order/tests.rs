@@ -62,6 +62,25 @@ async fn block_order_refuses_an_unmeasurable_item_on_the_sheet() {
 }
 
 #[tokio::test]
+async fn block_order_gives_the_same_plan_on_a_sheet_with_a_net_chain() {
+    let sheet = checked_two_blocks();
+    let args = request(&sheet);
+    let plain = served(&sheet, args.clone()).await;
+    let source = copperpour_sexp::parse_sexp(include_str!(
+        "../../../../../copperpour-core/tests/fixtures/net_chains_kicad11.kicad_sch"
+    ))
+    .unwrap();
+    let mut tree = sheet.tree.clone();
+    let SexpNode::List(items) = &mut tree else {
+        unreachable!()
+    };
+    items.push(source.find("net_chain").unwrap().clone());
+    let chained = served(&sheet.with_tree(tree), args).await;
+    assert_eq!(chained["status"], "improved", "{chained}");
+    assert_eq!(chained["plan"], plain["plan"]);
+}
+
+#[tokio::test]
 async fn block_order_refuses_missing_and_duplicate_targets() {
     let sheet = Sheet::fixture("two_blocks");
     let mut args = request(&sheet);
