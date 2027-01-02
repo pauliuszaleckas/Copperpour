@@ -29,6 +29,7 @@ mod elliptical_outline_tests;
 mod export_layers;
 mod footprint_fields;
 mod interactive_bom;
+mod net_chains;
 mod net_lengths;
 mod pad_nets;
 pub mod pcb_board;
