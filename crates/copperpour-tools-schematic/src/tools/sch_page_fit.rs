@@ -21,7 +21,7 @@ use copperpour_sexp::{
         LabelPlacement, LabelRatios, PinNameChoice, TextExtent, TextPlot, UnitNotation,
         check_text_extent, directive_flag_with_pen, flag, free_note_bounds_with_pen,
         label_placement_with_plot, library_text_bounds_with_pen, pin_text_bounds,
-        saved_field_bounds_with_plot, symbol_field_extent_with_plot,
+        saved_field_bounds_with_plot, sheet_file_field_bounds, symbol_field_extent_with_plot,
         unwrapped_text_box_bounds_with_plot,
     },
     transform_pin,
@@ -104,11 +104,13 @@ fn handle_check_schematic_page_fit(args: &Value) -> anyhow::Result<CallToolResul
                 }
                 unmeasured.push(missed);
             }
-            if let Some(bounds) = measured.bounds {
-                measured_count += usize::from(measured.missing.is_empty());
-                if let Some(finding) = violation(id, bounds, measured.intrudes, area.frame) {
-                    findings.push(finding);
-                }
+            if measured.missing.is_empty() && measured.extent().is_some() {
+                measured_count += 1;
+            }
+            if let Some(bounds) = measured.bounds
+                && let Some(finding) = violation(id, bounds, measured.intrudes, area.frame)
+            {
+                findings.push(finding);
             }
         }
     }
@@ -354,6 +356,9 @@ impl PlotSettings {
 struct Measurement {
     frame: Bbox,
     bounds: Option<SymbolBounds>,
+    /// Space that text KiCad translates may fill. It is no observed ink, so a
+    /// finding's `bounds` leave it out.
+    reserved: Option<SymbolBounds>,
     intrudes: bool,
     missing: Vec<&'static str>,
 }
@@ -367,6 +372,15 @@ impl Measurement {
         }
     }
 
+    /// Everything the item draws or may draw.
+    fn extent(&self) -> Option<SymbolBounds> {
+        let mut extent = self.bounds;
+        if let Some(reserved) = self.reserved {
+            merge(&mut extent, reserved);
+        }
+        extent
+    }
+
     fn include(&mut self, bounds: SymbolBounds, intrudes: bool) {
         merge(&mut self.bounds, bounds);
         self.intrudes |= intrudes;
@@ -377,10 +391,7 @@ impl Measurement {
         bounds: SymbolBounds,
         title: SymbolBounds,
     ) -> Result<(), &'static str> {
-        if ![bounds.min_x, bounds.min_y, bounds.max_x, bounds.max_y]
-            .into_iter()
-            .all(f64::is_finite)
-        {
+        if !is_finite(bounds) {
             return Err("invalid_item_geometry");
         }
         self.include(bounds, bounds.interiors_intersect(title));
@@ -540,6 +551,12 @@ pub(super) fn stroked_segment_intersects(
         || corners(bounds)
             .into_iter()
             .any(|p| point_segment_distance(p, a, b) < radius)
+}
+
+fn is_finite(b: SymbolBounds) -> bool {
+    [b.min_x, b.min_y, b.max_x, b.max_y]
+        .into_iter()
+        .all(f64::is_finite)
 }
 
 fn corners(b: SymbolBounds) -> [Point; 4] {
@@ -1262,7 +1279,11 @@ fn measure_item(
                     field.get(1).and_then(SexpNode::as_str),
                     Some("Sheetfile" | "Sheet file")
                 );
-                measure_saved_field(field, Ok((0.0, 0.0)), is_filename, title, plot, measured);
+                if is_filename {
+                    measure_sheet_file_field(field, title, plot, measured);
+                } else {
+                    measure_saved_field(field, Ok((0.0, 0.0)), title, plot, measured);
+                }
             }
             for pin in node.find_all("pin") {
                 let result =
@@ -1374,27 +1395,59 @@ fn measure_label_field(
     if flag(field, "show_name")
         && name.is_some_and(|name| NETCLASS_NAMES.contains(&name))
         && !matches!(
-            saved_field_bounds_with_plot(field, (0.0, 0.0), false, plot.text_plot()),
+            saved_field_bounds_with_plot(field, (0.0, 0.0), plot.text_plot()),
             Ok(None)
         )
     {
         measured.record(Err("netclass_field_name_not_measured"));
         return;
     }
-    measure_saved_field(field, offset, false, title, plot, measured);
+    measure_saved_field(field, offset, title, plot, measured);
+}
+
+/// Measures a hierarchical sheet's `Sheetfile` (or KiCad 6 `Sheet file`) field.
+/// When `(show_name no)` is set, KiCad translates the `File: ` prefix into its UI
+/// language, which the sheet does not record.
+fn measure_sheet_file_field(
+    field: &SexpNode,
+    title: SymbolBounds,
+    plot: &PlotSettings,
+    measured: &mut Measurement,
+) {
+    let result = (|| {
+        let Some(bounds) = sheet_file_field_bounds(field, plot.text_plot())? else {
+            return Ok(());
+        };
+        if bounds.exact {
+            return measured.include_box(bounds.possible, title);
+        }
+        if !is_finite(bounds.possible) {
+            return Err("invalid_item_geometry");
+        }
+        if let Some(guaranteed) = bounds.guaranteed {
+            measured.include_box(guaranteed, title)?;
+        }
+        if bounds.possible.interiors_intersect(title)
+            || frame_overflow(bounds.possible, measured.frame) != [0.0; 4]
+        {
+            return Err("sheet_file_prefix_not_measured");
+        }
+        merge(&mut measured.reserved, bounds.possible);
+        Ok(())
+    })();
+    measured.record(result);
 }
 
 /// Measures a field of a label, sheet or directive label at its saved position.
 fn measure_saved_field(
     field: &SexpNode,
     offset: Result<Point, &'static str>,
-    is_filename: bool,
     title: SymbolBounds,
     plot: &PlotSettings,
     measured: &mut Measurement,
 ) {
     let result = offset.and_then(|offset| {
-        let bounds = saved_field_bounds_with_plot(field, offset, is_filename, plot.text_plot());
+        let bounds = saved_field_bounds_with_plot(field, offset, plot.text_plot());
         include_optional(measured, bounds, title)
     });
     measured.record(result);
@@ -1607,7 +1660,7 @@ impl SheetBounds {
         if node.find_str("dnp") == Some("yes") {
             return Err("dnp_marker_not_measured");
         }
-        Ok(measured.bounds)
+        Ok(measured.extent())
     }
 
     pub fn conflict(&self, bounds: SymbolBounds) -> Option<&'static str> {
