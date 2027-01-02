@@ -18,11 +18,11 @@ use copperpour_sexp::{
         read_schematic, rule_area_outline, symbol_instance, symbol_parts_for_body_style,
     },
     text_bounds::{
-        LabelPlacement, LabelRatios, PinNameChoice, TextExtent, TextPlot, UnitNotation,
-        check_text_extent, directive_flag_with_pen, flag, free_note_bounds_with_pen,
-        label_placement_with_plot, library_text_bounds_with_pen, pin_text_bounds,
+        LabelPlacement, LabelRatios, LocalPowerIcon, PinNameChoice, TextExtent, TextPlot,
+        UnitNotation, check_text_extent, directive_flag_with_pen, flag, free_note_bounds_with_pen,
+        label_placement_with_plot, library_text_bounds_with_pen, local_power_icon, pin_text_bounds,
         saved_field_bounds_with_plot, sheet_file_field_bounds, symbol_field_extent_with_plot,
-        unwrapped_text_box_bounds_with_plot,
+        trim_field_value, unescape, unwrapped_text_box_bounds_with_plot,
     },
     transform_pin,
     writer::read_consistent,
@@ -43,10 +43,10 @@ pub(super) fn tool_def() -> ToolDef {
          reference suffixes from project settings and symbol unit names, pin graphic styles, \
          visible no-connect pins and selected pin alternates at the default pin symbol size \
          and line width, the X over a do-not-populate symbol whose visible pins are plain \
-         lines and whose body has no text, rule areas, and PNG images by their whole \
-         rectangle. A symbol on a reused sheet is checked with its Reference and unit in \
-         every placement. Reports per-item overflow and intrusion in millimetres. fits is \
-         null when there is no known conflict but the drawing area or some item bounds could \
+         lines and whose body has no text, local power symbol icons, rule areas, and PNG \
+         images by their whole rectangle. A symbol on a reused sheet is checked with its \
+         Reference and unit in every placement. Reports per-item overflow and intrusion in \
+         millimetres. fits is null when there is no known conflict but the drawing area or some item bounds could \
          not be checked.",
         json!({
             "type": "object",
@@ -415,16 +415,36 @@ impl Measurement {
     }
 
     fn include_circle(&mut self, (x, y): Point, inner: f64, outer: f64, title: SymbolBounds) {
-        let near =
-            (x - x.clamp(title.min_x, title.max_x)).hypot(y - y.clamp(title.min_y, title.max_y));
-        let far = (x - title.min_x)
-            .abs()
-            .max((x - title.max_x).abs())
-            .hypot((y - title.min_y).abs().max((y - title.max_y).abs()));
         self.include(
             grow(SymbolBounds::spanning((x, y), (x, y)), outer),
-            near < outer && far > inner,
+            circle_intersects_box(title, (x, y), inner, outer),
         );
+    }
+
+    fn include_local_power_icon(
+        &mut self,
+        icon: &LocalPowerIcon,
+        title: SymbolBounds,
+    ) -> Result<(), &'static str> {
+        let b = icon.bounds;
+        if ![b.min_x, b.min_y, b.max_x, b.max_y]
+            .into_iter()
+            .all(f64::is_finite)
+        {
+            return Err("invalid_item_geometry");
+        }
+        let intrudes = b.interiors_intersect(title)
+            && (circle_intersects_box(
+                title,
+                icon.circle_center,
+                0.0,
+                icon.circle_radius + icon.stroke_radius,
+            ) || icon
+                .curves
+                .iter()
+                .any(|&curve| stroked_cubic_bezier_intersects(title, curve, icon.stroke_radius)));
+        self.include(b, intrudes);
+        Ok(())
     }
 
     fn include_pin(
@@ -557,6 +577,49 @@ fn is_finite(b: SymbolBounds) -> bool {
     [b.min_x, b.min_y, b.max_x, b.max_y]
         .into_iter()
         .all(f64::is_finite)
+}
+
+fn circle_intersects_box(title: SymbolBounds, (x, y): Point, inner: f64, outer: f64) -> bool {
+    let near = (x - x.clamp(title.min_x, title.max_x)).hypot(y - y.clamp(title.min_y, title.max_y));
+    let far = (x - title.min_x)
+        .abs()
+        .max((x - title.max_x).abs())
+        .hypot((y - title.min_y).abs().max((y - title.max_y).abs()));
+    near < outer && far > inner
+}
+
+fn stroked_cubic_bezier_intersects(
+    bounds: SymbolBounds,
+    curve: (Point, Point, Point, Point),
+    radius: f64,
+) -> bool {
+    fn recurse(
+        bounds: SymbolBounds,
+        (p0, p1, p2, p3): (Point, Point, Point, Point),
+        radius: f64,
+        depth: u8,
+    ) -> bool {
+        let mut hull = SymbolBounds::spanning(p0, p1);
+        hull.include(p2.0, p2.1);
+        hull.include(p3.0, p3.1);
+        if !grow(hull, radius).interiors_intersect(bounds) {
+            return false;
+        }
+        let flatness = point_segment_distance(p1, p0, p3).max(point_segment_distance(p2, p0, p3));
+        if flatness <= 1e-6 || depth >= 16 {
+            return stroked_segment_intersects(bounds, p0, p3, radius);
+        }
+        let mid = |a: Point, b: Point| ((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5);
+        let p01 = mid(p0, p1);
+        let p12 = mid(p1, p2);
+        let p23 = mid(p2, p3);
+        let p012 = mid(p01, p12);
+        let p123 = mid(p12, p23);
+        let p0123 = mid(p012, p123);
+        recurse(bounds, (p0, p01, p012, p0123), radius, depth + 1)
+            || recurse(bounds, (p0123, p123, p23, p3), radius, depth + 1)
+    }
+    recurse(bounds, curve, radius, 0)
 }
 
 fn corners(b: SymbolBounds) -> [Point; 4] {
@@ -769,19 +832,41 @@ fn measure_symbol(
             }
             continue;
         }
-        let field = symbol_field_extent_with_plot(property, &instance, lib, None, text_plot)
-            .and_then(|extent| {
-                let Some(extent) = extent else {
-                    return Ok(());
-                };
-                if name == Some("Value")
-                    && lib.is_some_and(|lib| lib.find_str("power") == Some("local"))
-                {
-                    measured.record(Err("local_power_icon_not_measured"));
+        let is_local_power_value =
+            name == Some("Value") && lib.is_some_and(|lib| lib.find_str("power") == Some("local"));
+        // KiCad trims a local power symbol's saved Value before drawing it.
+        let trimmed = property
+            .get(2)
+            .and_then(SexpNode::as_str)
+            .filter(|_| is_local_power_value)
+            .map(|value| with_text(property, trim_field_value(value)));
+        let drawn = trimmed.as_ref().unwrap_or(property);
+        // A blank Value without show_name plots only its icon, no text run.
+        let blank_local_power_value = is_local_power_value
+            && !flag(drawn, "show_name")
+            && drawn
+                .get(2)
+                .and_then(SexpNode::as_str)
+                .is_some_and(|value| trim_field_value(&unescape(value)).is_empty());
+        if !blank_local_power_value {
+            let field = symbol_field_extent_with_plot(drawn, &instance, lib, None, text_plot)
+                .and_then(|extent| {
+                    let Some(extent) = extent else {
+                        return Ok(());
+                    };
+                    measure_text(drawn, extent, title, measured)
+                });
+            measured.record(field);
+        }
+        if is_local_power_value {
+            let icon = local_power_icon(property, &instance).and_then(|icon| {
+                if let Some(icon) = icon {
+                    measured.include_local_power_icon(&icon, title)?;
                 }
-                measure_text(property, extent, title, measured)
+                Ok(())
             });
-        measured.record(field);
+            measured.record(icon);
+        }
     }
     Ok(())
 }

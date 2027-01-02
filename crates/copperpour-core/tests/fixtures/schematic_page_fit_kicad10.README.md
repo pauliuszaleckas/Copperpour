@@ -896,3 +896,95 @@ matching installed `LANG` (without one, KiCad stayed in English):
 | `~{child}.kicad_sch` | 12 mil, -1.0 | `ro` | (122.27, 114.827) to (143.258, 117.612) |
 | `~{child}.kicad_sch` | 12 mil, -1.0 | `zh_CN` | (122.089, 114.646) to (141.807, 117.612) |
 | `~{child}.kicad_sch` | 12 mil, -1.0 | `ta` | (122.27, 114.827) to (146.766, 117.612) |
+
+## Local power icons
+
+`power_driver_priority_kicad10/after/ERC_same_name_local_global_power_port.kicad_sch`
+contains a `(power local)` symbol (`power:GND`, `#PWR01`, UUID
+`1fc1cfd6-80d5-4eaf-9101-2601aa18535d`) and a `(power global)` symbol (`VCC_1`, `#PWR03`,
+UUID `26e539ab-0f72-4a4e-8c8d-d16107f0e27e`). KiCad 10.0.9 draws a teardrop map-pin icon
+beside a visible `Value` field on `(power local)` symbols only (not `(power global)` or
+legacy `(power)`), including when `dnp yes` is set or `Value` is empty or whitespace.
+
+The icon geometry is derived from the field's `SCH_FIELD::GetBoundingBox` box height `H`
+and its own `TextStyle::pen` (ignoring project `default_line_thickness` and
+`overbar_offset_ratio`): `S = (2/3) * H`, half-width `S * (sqrt(5) - 1) / 4`, stroke width
+`0.1 * S`, and inner circle radius `S / 15` centred at `(0, -S / 6)`. It sits to the left
+of horizontal text and below vertical text, with the outline's left (for vertical text,
+bottom) edge `H / 2` outside the field box edge.
+
+Measured with `kicad-cli sch export svg --exclude-drawing-sheet` (KiCad 10.0.9):
+
+| Case (on `#PWR01` `Value`) | Circle centre (mm) | Stroke / radius (mm) | Ink bounds (mm) |
+| --- | --- | --- | --- |
+| Unmodified (`ZZZ_LOCAL` at `134.62, 86.36, 0`) | (128.7373, 86.1330) | 0.1362 / 0.0908 | (128.2483, 85.5711) to (129.2263, 87.1092) |
+| Moved to `(18.0, 86.36, 0)` (text from 12.9345) | (12.1173, 86.1330) | 0.1362 / 0.0908 | (11.6283, 85.5711) to (12.6063, 87.1092) |
+| Same, project `default_line_thickness: 20` | (12.1173, 86.1330) | 0.1362 / 0.0908 | (11.6283, 85.5711) to (12.6063, 87.1092) |
+| Moved to `(134.62, 192.0, 90)` (text to 197.0654) | (134.3930, 197.8826) | 0.1362 / 0.0908 | (133.8311, 197.3936) to (135.3692, 198.3716) |
+| `show_name yes` at `(21.5, 86.36, 0)` | (12.2609, 86.1330) | 0.1362 / 0.0908 | (11.7719, 85.5711) to (12.7499, 87.1092) |
+| `~{ZZZ_LOCAL}` at `(18.0, 86.36, 0)` | (12.0317, 86.1007) | 0.1556 / 0.1037 | (11.4731, 85.4588) to (12.5904, 87.2159) |
+| `Z^{2}` at `(14.0, 86.36, 0)` | (12.1392, 86.1198) | 0.1441 / 0.0960 | (11.6217, 85.5252) to (12.6567, 87.1527) |
+| `bold yes` at `(18.0, 86.36, 0)` | (11.8763, 86.0958) | 0.1584 / 0.1056 | (11.3074, 85.4421) to (12.4453, 87.2316) |
+| `thickness 0.3` at `(18.0, 86.36, 0)` | (11.7598, 86.0779) | 0.1692 / 0.1128 | (11.1522, 85.3798) to (12.3674, 87.2909) |
+| `""` or `"   "` at `(12.4, 86.36, 0)` | (11.9979, 86.2981) | 0.0371 / 0.0247 | (11.8646, 86.1448) to (12.1312, 86.5644) |
+| `""` size `10.16` at `(179.4656, 165.0955, 0)` | (176.2500, 164.6002) | 0.2971 / 0.1981 | (175.1832, 163.3744) to (177.3168, 166.7300) |
+| `""` size `10.16` at `(179.80, 165.30, 0)` | (176.5844, 164.8047) | 0.2971 / 0.1981 | (175.5175, 163.5789) to (177.6513, 166.9344) |
+
+In the penultimate row, the icon's bounding box overlaps the A4 title block
+`(177.0022, 166.0072)`, while the teardrop outline clears it by `0.4735 mm` centreline
+(`half_pen = 0.1485 mm`). In the last row, the curve enters the title block
+(`0.0830 mm < 0.1485 mm`).
+
+The unit test in `crates/copperpour-sexp/src/text_bounds.rs` checks these, with the symbol
+at `(100, 95)` and `Value` `VCC` at `(100, 100, 0)`, size `1.27`, unless the row says
+otherwise. An escaped `{space}` is not trimmed:
+
+| Case | Circle centre (mm) | Stroke / radius (mm) | Ink bounds (mm) |
+| --- | --- | --- | --- |
+| `VCC` | (97.4737, 99.7730) | 0.1362 / 0.0908 | (96.9847, 99.2111) to (97.9627, 100.7492) |
+| `""` or `"   "` | (99.5979, 99.9381) | 0.0371 / 0.0247 | (99.4645, 99.7848) to (99.7313, 100.2044) |
+| `" VCC "` or `VCC` between tabs | (97.4737, 99.7730) | 0.1362 / 0.0908 | (96.9847, 99.2111) to (97.9627, 100.7492) |
+| `" VCC{space} "` or `{space}VCC` | (96.9899, 99.7730) | 0.1362 / 0.0908 | (96.5009, 99.2111) to (97.4789, 100.7492) |
+| `{space}{space}{space}` | (97.8366, 99.7730) | 0.1362 / 0.0908 | (97.3476, 99.2111) to (98.3256, 100.7492) |
+| `show_name yes` | (94.1173, 99.7730) | 0.1362 / 0.0908 | (93.6283, 99.2111) to (94.6063, 100.7492) |
+| `""`, `show_name yes` | (95.9316, 99.7730) | 0.1362 / 0.0908 | (95.4426, 99.2111) to (96.4206, 100.7492) |
+| `~{VCC}` | (97.3881, 99.7407) | 0.1556 / 0.1037 | (96.8295, 99.0988) to (97.9468, 100.8559) |
+| `~{}` | (99.5745, 99.9292) | 0.0424 / 0.0283 | (99.4222, 99.7541) to (99.7269, 100.2334) |
+| `V^{CC}` | (97.6674, 99.7598) | 0.1441 / 0.0960 | (97.1499, 99.1652) to (98.1848, 100.7927) |
+| `V_{A^{B}}` | (97.7749, 99.7730) | 0.1362 / 0.0908 | (97.2859, 99.2111) to (98.2639, 100.7492) |
+| `bold yes` | (97.2327, 99.7358) | 0.1584 / 0.1056 | (96.6638, 99.0821) to (97.8017, 100.8716) |
+| `thickness 0.3` | (97.1162, 99.7179) | 0.1692 / 0.1128 | (96.5086, 99.0198) to (97.7238, 100.9309) |
+| `size 1.27 2.54` | (95.3847, 99.7111) | 0.1733 / 0.1155 | (94.7623, 98.9960) to (96.0071, 100.9535) |
+| `size 2.54 1.27` | (97.0369, 99.6079) | 0.2352 / 0.1568 | (96.1923, 98.6374) to (97.8816, 101.2940) |
+| `justify left` | (99.3992, 99.7730) | 0.1362 / 0.0908 | (98.9102, 99.2111) to (99.8882, 100.7492) |
+| `justify right` | (95.5482, 99.7730) | 0.1362 / 0.0908 | (95.0592, 99.2111) to (96.0372, 100.7492) |
+| `justify top` | (97.4737, 100.4977) | 0.1362 / 0.0908 | (96.9847, 99.9358) to (97.9627, 101.4739) |
+| `justify bottom` | (97.4737, 99.0482) | 0.1362 / 0.0908 | (96.9847, 98.4863) to (97.9627, 100.0244) |
+| field rotated 90 | (99.7730, 102.5262) | 0.1362 / 0.0908 | (99.2111, 102.0372) to (100.7492, 103.0152) |
+| field rotated 180 | (97.4737, 99.7729) | 0.1362 / 0.0908 | (96.9847, 99.2110) to (97.9627, 100.7491) |
+| field rotated 270 | (99.7729, 102.5262) | 0.1362 / 0.0908 | (99.2110, 102.0372) to (100.7491, 103.0152) |
+| symbol rotated 90, `justify left` | (99.7730, 100.6007) | 0.1362 / 0.0908 | (99.2111, 100.1117) to (100.7492, 101.0897) |
+| symbol rotated 180, `justify left` | (95.5482, 99.7729) | 0.1362 / 0.0908 | (95.0592, 99.2110) to (96.0372, 100.7491) |
+| symbol rotated 270, `justify left` | (99.7729, 104.4517) | 0.1362 / 0.0908 | (99.2110, 103.9627) to (100.7491, 104.9407) |
+| symbol `mirror x`, `justify left` | (99.3992, 99.7729) | 0.1362 / 0.0908 | (98.9102, 99.2110) to (99.8882, 100.7491) |
+| symbol `mirror x`, `justify top` | (97.4737, 99.0482) | 0.1362 / 0.0908 | (96.9847, 98.4863) to (97.9627, 100.0244) |
+| symbol `mirror y`, `justify left` | (95.5482, 99.7730) | 0.1362 / 0.0908 | (95.0592, 99.2111) to (96.0372, 100.7492) |
+| symbol `mirror y`, `justify top` | (97.4737, 100.4977) | 0.1362 / 0.0908 | (96.9847, 99.9358) to (97.9627, 101.4739) |
+
+KiCad trims ASCII whitespace from the saved `Value` before drawing it, so such padding
+moves neither the text nor the icon. It does not trim Unicode spaces. Text ink on
+`#PWR01`, against the frame's right edge at 285.0022:
+
+| Value | Position | Text ink x (mm) |
+| --- | --- | --- |
+| `"VCC"`, `"VCC        "`, `"        VCC"` or `VCC` and two tabs | `(284, 86.36, 0)` | 282.2304 to 285.6485 |
+| `VCC` and eight U+00A0 | `(284, 86.36, 0)` | ends at 281.7781 |
+| `VCC` and eight U+2003 | `(284, 86.36, 0)` | ends at 282.7457 |
+| `VCC` and eight U+3000 | `(284, 86.36, 0)` | ends at 280.3265 |
+| `"VCC        "`, `show_name yes` | `(281, 86.36, 0)` | 275.8740 to 286.0049 |
+| `VCC{space}{space}{space}` | `(16, 86.36, 0)` | 12.7790 to 16.1971 (icon from 11.5333) |
+| `{space}` | `(12.4, 86.36, 0)` | none (icon from 10.7152) |
+| `{space}` | `(285.6, 86.36, 0)` | none (icon to 284.8932) |
+
+Only `Value` has the icon: with `Value` hidden, a visible `Note` field reading `ZZZ_LOCAL`
+at `(18.0, 86.36, 0)` is drawn from 12.9345 with no icon.

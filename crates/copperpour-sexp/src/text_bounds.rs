@@ -1362,6 +1362,187 @@ fn field_run(
     moved(upright, x + cx, y + cy, 0.0)
 }
 
+/// A cubic Bezier segment `(start, control1, control2, end)` in millimetres.
+pub type CubicBezier = ((f64, f64), (f64, f64), (f64, f64), (f64, f64));
+
+/// The teardrop map-pin icon KiCad 10 draws to the left of (or below, when
+/// vertical) a visible `Value` field on a `(power local)` symbol.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocalPowerIcon {
+    /// Three cubic Bezier segments forming the teardrop outline (centreline).
+    pub curves: [CubicBezier; 3],
+    /// Centre of the inner filled circle.
+    pub circle_center: (f64, f64),
+    /// Centreline radius of the inner filled circle (stroked with `stroke_radius`).
+    pub circle_radius: f64,
+    /// Half the plotted stroke width for both the outline and inner filled circle.
+    pub stroke_radius: f64,
+    /// Exact outer ink bounding box of the icon.
+    pub bounds: SymbolBounds,
+}
+
+fn is_quarter_turn(degrees: f64) -> bool {
+    degrees.is_finite() && ((degrees / 90.0) - (degrees / 90.0).round()).abs() <= 1e-9
+}
+
+/// Trim a saved field value as KiCad does before drawing it: ASCII whitespace only.
+/// Unicode spaces such as U+00A0 stay, unlike with [`str::trim`].
+pub fn trim_field_value(value: &str) -> &str {
+    value.trim_matches(|c| matches!(c, ' ' | '\t'..='\r'))
+}
+
+/// Compute the icon KiCad 10 draws beside a `(power local)` symbol's `Value`
+/// property. Returns `Ok(None)` when `property` is hidden.
+///
+/// The icon size follows the field's own `TextStyle::pen` (clamped explicit
+/// `thickness`, bold `width / 5`, or default `width / 8`), not the project's
+/// `default_line_thickness` or `overbar_offset_ratio`.
+pub fn local_power_icon(
+    property: &SexpNode,
+    instance: &crate::schematic::SymbolInstance,
+) -> Result<Option<LocalPowerIcon>, &'static str> {
+    if symbol_field_is_hidden(property) {
+        return Ok(None);
+    }
+    let name = property
+        .get(1)
+        .and_then(SexpNode::as_str)
+        .ok_or("invalid_field")?;
+    let value = property
+        .get(2)
+        .and_then(SexpNode::as_str)
+        .ok_or("invalid_field")?;
+    // KiCad trims the saved string, so an escaped `{space}` still counts.
+    let mut text = unescape(trim_field_value(value));
+    checked_text(&text, property)?;
+    if unbalanced_markup(&text) {
+        return Err("local_power_icon_not_measured");
+    }
+    let (x, y, angle) = parse_at(property).ok_or("invalid_field_position")?;
+    if !x.is_finite() || !y.is_finite() {
+        return Err("invalid_field_position");
+    }
+    if !is_quarter_turn(angle) || !is_quarter_turn(instance.rotation) {
+        return Err("local_power_icon_not_measured");
+    }
+    let font = property.find("effects").and_then(|e| e.find("font"));
+    if let Some(size) = font.and_then(|f| f.find("size")) {
+        let height = size.get_f64(1).ok_or("local_power_icon_not_measured")?;
+        if !height.is_finite() || height <= 0.0 {
+            return Err("local_power_icon_not_measured");
+        }
+        if size.get(2).is_some() {
+            let width = size.get_f64(2).ok_or("local_power_icon_not_measured")?;
+            if !width.is_finite() || width <= 0.0 {
+                return Err("local_power_icon_not_measured");
+            }
+        }
+    }
+    if let Some(thickness) = font.and_then(|f| f.find("thickness")) {
+        let t = thickness
+            .get_f64(1)
+            .ok_or("local_power_icon_not_measured")?;
+        if !t.is_finite() || t < 0.0 {
+            return Err("local_power_icon_not_measured");
+        }
+    }
+    if flag(property, "show_name") {
+        text = format!("{name}: {text}");
+    }
+    let style = TextStyle::with_pen(property, DEFAULT_LINE_WIDTH_MM, true);
+    let drawn = Drawn::of(&text);
+    let has_overbar = text.contains("~{");
+    let cell = if drawn.chars.is_empty() {
+        0.0
+    } else if drawn.superscript() {
+        1.08
+    } else {
+        1.0
+    };
+    let extent_y = cell * style.height + 3.0 * style.pen;
+    let overbar_shift = if has_overbar { extent_y / 12.0 } else { 0.0 };
+    let half_width = style.box_width(&drawn) / 2.0;
+    let centre = (
+        match style.horizontal {
+            Justify::Start => half_width,
+            Justify::Center => 0.0,
+            Justify::End => -half_width,
+        },
+        match style.vertical {
+            Justify::Start => 0.415 * extent_y + overbar_shift,
+            Justify::Center => 0.0,
+            Justify::End => -0.415 * extent_y - overbar_shift,
+        },
+    );
+    let (cx, cy) = placed(turn(centre, angle), instance.pin_transform());
+    let box_center = (x + cx, y + cy);
+    let box_height = 1.17 * extent_y + if has_overbar { extent_y / 6.0 } else { 0.0 };
+    let icon_height = (2.0 / 3.0) * box_height;
+    let half_w = icon_height * (5.0_f64.sqrt() - 1.0) / 4.0;
+    let offset = half_width + (0.75 * icon_height - half_w);
+    let vertical = field_drawn_orientation(angle, instance.rotation) == "vertical";
+    let origin = if vertical {
+        (box_center.0, box_center.1 + offset)
+    } else {
+        (box_center.0 - offset, box_center.1)
+    };
+    let pt = |dx: f64, dy: f64| {
+        let (rx, ry) = if vertical {
+            turn((dx, dy), 90.0)
+        } else {
+            (dx, dy)
+        };
+        (origin.0 + rx, origin.1 + ry)
+    };
+    let s = icon_height;
+    let curves = [
+        (
+            pt(0.0, 0.5 * s),
+            pt(0.0, 0.25 * s),
+            pt(-half_w, 0.10 * s),
+            pt(-half_w, -s / 6.0),
+        ),
+        (
+            pt(-half_w, -s / 6.0),
+            pt(-half_w, -0.65 * s),
+            pt(half_w, -0.65 * s),
+            pt(half_w, -s / 6.0),
+        ),
+        (
+            pt(half_w, -s / 6.0),
+            pt(half_w, 0.10 * s),
+            pt(0.0, 0.25 * s),
+            pt(0.0, 0.5 * s),
+        ),
+    ];
+    let circle_center = pt(0.0, -s / 6.0);
+    let circle_radius = s / 15.0;
+    let stroke_radius = 0.05 * s;
+    let local_bounds = SymbolBounds {
+        min_x: -(half_w + stroke_radius),
+        min_y: -((12.7 / 24.0) * s + stroke_radius),
+        max_x: half_w + stroke_radius,
+        max_y: 0.5 * s + stroke_radius,
+    };
+    let bounds = moved(
+        if vertical {
+            turned(local_bounds, 90.0)
+        } else {
+            local_bounds
+        },
+        origin.0,
+        origin.1,
+        0.0,
+    );
+    Ok(Some(LocalPowerIcon {
+        curves,
+        circle_center,
+        circle_radius,
+        stroke_radius,
+        bounds,
+    }))
+}
+
 /// Inner and outer bounds for a placed symbol's visible field box. Unlike the
 /// plotted run, a field box includes the anchor for ordinary stroke text.
 /// Unbounded substitutions and font faces provide neither bound.
@@ -3628,6 +3809,428 @@ mod tests {
         assert_eq!(
             sheet_file_field_bounds(&sheet_file_node(&var_src), TextPlot::default()),
             Err("unresolved_text_variable")
+        );
+    }
+
+    #[test]
+    fn local_power_icon_matches_kicad_10_svg_oracle() {
+        let base_instance =
+            |rotation: f64, mirror_x: bool, mirror_y: bool| crate::schematic::SymbolInstance {
+                lib_id: "power:GND".to_string(),
+                lib_name: None,
+                reference: "#PWR01".to_string(),
+                value: "VCC".to_string(),
+                footprint: String::new(),
+                unit: 1,
+                body_style: 1,
+                x: 100.0,
+                y: 95.0,
+                rotation,
+                mirror_x,
+                mirror_y,
+                uuid: Some("1fc1cfd6-80d5-4eaf-9101-2601aa18535d".to_string()),
+            };
+        let prop = |value: &str, at: &str, extra: &str, effects: &str| {
+            parse_sexp(&format!(
+                r#"(property "Value" "{value}" (at {at}) {extra} (effects {effects}))"#
+            ))
+            .unwrap()
+        };
+        let check = |label: &str,
+                     p: &SexpNode,
+                     inst: &crate::schematic::SymbolInstance,
+                     cx: f64,
+                     cy: f64,
+                     sw: f64,
+                     r: f64| {
+            let icon = local_power_icon(p, inst)
+                .unwrap_or_else(|e| panic!("{label}: {e}"))
+                .unwrap_or_else(|| panic!("{label}: expected icon"));
+            assert!(
+                (icon.circle_center.0 - cx).abs() < 0.001
+                    && (icon.circle_center.1 - cy).abs() < 0.001,
+                "{label}: center {:?} vs ({cx}, {cy})",
+                icon.circle_center
+            );
+            assert!(
+                (icon.stroke_radius * 2.0 - sw).abs() < 0.001,
+                "{label}: stroke_width {} vs {sw}",
+                icon.stroke_radius * 2.0
+            );
+            assert!(
+                (icon.circle_radius - r).abs() < 0.001,
+                "{label}: circle_radius {} vs {r}",
+                icon.circle_radius
+            );
+        };
+
+        // KiCad 10.0.9 SVG measurements from ERC_same_name_local_global_power_port.kicad_sch
+        // and derived variants (see schematic_page_fit_kicad10.README.md).
+        let inst0 = base_instance(0.0, false, false);
+        check(
+            "default VCC",
+            &prop("VCC", "100 100 0", "", "(font (size 1.27 1.27))"),
+            &inst0,
+            97.4737,
+            99.7730,
+            0.1362,
+            0.0908,
+        );
+        check(
+            "empty",
+            &prop("", "100 100 0", "", "(font (size 1.27 1.27))"),
+            &inst0,
+            99.5979,
+            99.9381,
+            0.0371,
+            0.0247,
+        );
+        check(
+            "spaces",
+            &prop("   ", "100 100 0", "", "(font (size 1.27 1.27))"),
+            &inst0,
+            99.5979,
+            99.9381,
+            0.0371,
+            0.0247,
+        );
+        for (value, cx) in [
+            (" VCC ", 97.4737),
+            ("\tVCC\t", 97.4737),
+            (" VCC{space} ", 96.9899),
+            ("{space}VCC", 96.9899),
+            ("{space}{space}{space}", 97.8366),
+        ] {
+            check(
+                value,
+                &prop(value, "100 100 0", "", "(font (size 1.27 1.27))"),
+                &inst0,
+                cx,
+                99.7730,
+                0.1362,
+                0.0908,
+            );
+        }
+        check(
+            "show_name VCC",
+            &prop(
+                "VCC",
+                "100 100 0",
+                "(show_name yes)",
+                "(font (size 1.27 1.27))",
+            ),
+            &inst0,
+            94.1173,
+            99.7730,
+            0.1362,
+            0.0908,
+        );
+        check(
+            "show_name empty",
+            &prop(
+                "",
+                "100 100 0",
+                "(show_name yes)",
+                "(font (size 1.27 1.27))",
+            ),
+            &inst0,
+            95.9316,
+            99.7730,
+            0.1362,
+            0.0908,
+        );
+        check(
+            "overbar ~{VCC}",
+            &prop("~{VCC}", "100 100 0", "", "(font (size 1.27 1.27))"),
+            &inst0,
+            97.3881,
+            99.7407,
+            0.1556,
+            0.1037,
+        );
+        check(
+            "empty overbar ~{}",
+            &prop("~{}", "100 100 0", "", "(font (size 1.27 1.27))"),
+            &inst0,
+            99.5745,
+            99.9292,
+            0.0424,
+            0.0283,
+        );
+        check(
+            "superscript V^{CC}",
+            &prop("V^{CC}", "100 100 0", "", "(font (size 1.27 1.27))"),
+            &inst0,
+            97.6674,
+            99.7598,
+            0.1441,
+            0.0960,
+        );
+        check(
+            "nested sub+sup V_{A^{B}}",
+            &prop("V_{A^{B}}", "100 100 0", "", "(font (size 1.27 1.27))"),
+            &inst0,
+            97.7749,
+            99.7730,
+            0.1362,
+            0.0908,
+        );
+        check(
+            "bold",
+            &prop("VCC", "100 100 0", "", "(font (size 1.27 1.27) (bold yes))"),
+            &inst0,
+            97.2327,
+            99.7358,
+            0.1584,
+            0.1056,
+        );
+        check(
+            "thickness 0.3",
+            &prop(
+                "VCC",
+                "100 100 0",
+                "",
+                "(font (size 1.27 1.27) (thickness 0.3))",
+            ),
+            &inst0,
+            97.1162,
+            99.7179,
+            0.1692,
+            0.1128,
+        );
+        check(
+            "asymmetric h1.27 w2.54",
+            &prop("VCC", "100 100 0", "", "(font (size 1.27 2.54))"),
+            &inst0,
+            95.3847,
+            99.7111,
+            0.1733,
+            0.1155,
+        );
+        check(
+            "asymmetric h2.54 w1.27",
+            &prop("VCC", "100 100 0", "", "(font (size 2.54 1.27))"),
+            &inst0,
+            97.0369,
+            99.6079,
+            0.2352,
+            0.1568,
+        );
+        for (justify, cx, cy) in [
+            ("left", 99.3992, 99.7730),
+            ("right", 95.5482, 99.7730),
+            ("top", 97.4737, 100.4977),
+            ("bottom", 97.4737, 99.0482),
+        ] {
+            check(
+                &format!("justify {justify}"),
+                &prop(
+                    "VCC",
+                    "100 100 0",
+                    "",
+                    &format!("(font (size 1.27 1.27)) (justify {justify})"),
+                ),
+                &inst0,
+                cx,
+                cy,
+                0.1362,
+                0.0908,
+            );
+        }
+        for (ang, cx, cy) in [
+            (90, 99.7730, 102.5262),
+            (180, 97.4737, 99.7729),
+            (270, 99.7729, 102.5262),
+        ] {
+            check(
+                &format!("field rot {ang}"),
+                &prop(
+                    "VCC",
+                    &format!("100 100 {ang}"),
+                    "",
+                    "(font (size 1.27 1.27))",
+                ),
+                &inst0,
+                cx,
+                cy,
+                0.1362,
+                0.0908,
+            );
+        }
+        for (label, inst, cx, cy) in [
+            (
+                "sym 90 jleft",
+                base_instance(90.0, false, false),
+                99.7730,
+                100.6007,
+            ),
+            (
+                "sym 180 jleft",
+                base_instance(180.0, false, false),
+                95.5482,
+                99.7729,
+            ),
+            (
+                "sym 270 jleft",
+                base_instance(270.0, false, false),
+                99.7729,
+                104.4517,
+            ),
+            (
+                "sym mx jleft",
+                base_instance(0.0, true, false),
+                99.3992,
+                99.7729,
+            ),
+            (
+                "sym my jleft",
+                base_instance(0.0, false, true),
+                95.5482,
+                99.7730,
+            ),
+            (
+                "sym mx jtop",
+                base_instance(0.0, true, false),
+                97.4737,
+                99.0482,
+            ),
+            (
+                "sym my jtop",
+                base_instance(0.0, false, true),
+                97.4737,
+                100.4977,
+            ),
+        ] {
+            let justify = if label.contains("jtop") {
+                "top"
+            } else {
+                "left"
+            };
+            check(
+                label,
+                &prop(
+                    "VCC",
+                    "100 100 0",
+                    "",
+                    &format!("(font (size 1.27 1.27)) (justify {justify})"),
+                ),
+                &inst,
+                cx,
+                cy,
+                0.1362,
+                0.0908,
+            );
+        }
+
+        // Hidden Value returns Ok(None).
+        assert_eq!(
+            local_power_icon(
+                &prop("VCC", "100 100 0", "(hide yes)", "(font (size 1.27 1.27))"),
+                &inst0
+            ),
+            Ok(None)
+        );
+        assert_eq!(
+            local_power_icon(
+                &prop("VCC", "100 100 0", "", "(font (size 1.27 1.27)) (hide yes)"),
+                &inst0
+            ),
+            Ok(None)
+        );
+
+        // Refusal branches.
+        let unmeasured = Err("local_power_icon_not_measured");
+        assert_eq!(
+            local_power_icon(
+                &prop("VCC", "100 100 45", "", "(font (size 1.27 1.27))"),
+                &inst0
+            ),
+            unmeasured
+        );
+        assert_eq!(
+            local_power_icon(
+                &prop("VCC", "100 100 0", "", "(font (size 1.27 1.27))"),
+                &base_instance(45.0, false, false)
+            ),
+            unmeasured
+        );
+        for bad_size in ["0 1.27", "-1.27 1.27", "1.27 0", "1.27 -1.27"] {
+            assert_eq!(
+                local_power_icon(
+                    &prop("VCC", "100 100 0", "", &format!("(font (size {bad_size}))")),
+                    &inst0
+                ),
+                unmeasured,
+                "bad size {bad_size}"
+            );
+        }
+        assert_eq!(
+            local_power_icon(
+                &prop(
+                    "VCC",
+                    "100 100 0",
+                    "",
+                    "(font (size 1.27 1.27) (thickness -0.1))"
+                ),
+                &inst0
+            ),
+            unmeasured
+        );
+        assert_eq!(
+            local_power_icon(
+                &prop("~{VCC", "100 100 0", "", "(font (size 1.27 1.27))"),
+                &inst0
+            ),
+            unmeasured
+        );
+        // KiCad draws a Unicode space that `str::trim` would drop.
+        for value in ["VCC\u{a0}", "\u{2003}VCC", "\u{3000}"] {
+            assert_eq!(
+                local_power_icon(
+                    &prop(value, "100 100 0", "", "(font (size 1.27 1.27))"),
+                    &inst0
+                ),
+                Err("unsupported_glyph"),
+                "{value:?}"
+            );
+        }
+        assert_eq!(
+            local_power_icon(
+                &prop("", "100 100 0", "", "(font (size 1.27 1.27) (italic yes))"),
+                &inst0
+            ),
+            Err("unsupported_text_style")
+        );
+        assert_eq!(
+            local_power_icon(
+                &prop(
+                    "",
+                    "100 100 0",
+                    "",
+                    r#"(font (face "DejaVu Sans") (size 1.27 1.27))"#
+                ),
+                &inst0
+            ),
+            Err("unsupported_text_style")
+        );
+        assert_eq!(
+            local_power_icon(
+                &prop(
+                    "",
+                    "100 100 0",
+                    "",
+                    "(font (size 1.27 1.27)) (justify mirror)"
+                ),
+                &inst0
+            ),
+            Err("unsupported_text_style")
+        );
+        assert_eq!(
+            local_power_icon(
+                &prop("VCC", "nan 100 0", "", "(font (size 1.27 1.27))"),
+                &inst0
+            ),
+            Err("invalid_field_position")
         );
     }
 }
